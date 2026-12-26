@@ -2,12 +2,78 @@ package cn.fzu.rollcall.network
 
 import android.util.Log
 import cn.fzu.rollcall.crypto.AesCrypto
+import cn.fzu.rollcall.model.PersistedSsoCookie
+import okhttp3.Cookie
 import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+
+/**
+ * 学校要求交互认证（短信验证、二次风控认证、图形/滑块验证码或身份选择）时抛出。
+ * 上层界面收到此异常后可直接引导用户在 App 内完成混合短信认证。
+ */
+class InteractiveAuthRequiredException(
+    message: String,
+    val reason: Reason = Reason.SMS_OR_MFA,
+    val maskedPhone: String = "",
+) : RuntimeException(message) {
+    enum class Reason {
+        SMS_OR_MFA,
+        CAPTCHA,
+        IDENTITY_SELECT,
+        RISK_CONTROL,
+    }
+}
+
+/**
+ * 原生短信验证会话上下文（仅驻留进程内存，认证结束即释放）。
+ */
+class NativeSmsSession internal constructor(
+    val username: String,
+    val phoneNumber: String,
+    val maskedPhone: String,
+    val execution: String,
+    val croypto: String,
+    val refererUrl: String,
+    val isSecondAuth: Boolean,
+    internal val cookieJar: SessionCookieJar,
+)
+
+/** 准备原生短信认证会话的探测结果。 */
+sealed class SmsPrepareResult {
+    data class AlreadyAuthenticated(
+        val token: String,
+        val cookies: List<PersistedSsoCookie>,
+    ) : SmsPrepareResult()
+
+    data class ReadyForNativeSms(val session: NativeSmsSession) : SmsPrepareResult()
+    data class RequiresWebView(val reason: String) : SmsPrepareResult()
+}
+
+/** 原生发送短信验证码的结果。 */
+sealed class SmsSendResult {
+    data class Sent(val cooldownSeconds: Int, val displayPhone: String) : SmsSendResult()
+    data class RequiresWebView(val reason: String) : SmsSendResult()
+    data class Error(val message: String) : SmsSendResult()
+}
+
+/** 原生提交短信验证码校验的结果。 */
+sealed class SmsVerifyResult {
+    data class Success(
+        val token: String,
+        val cookies: List<PersistedSsoCookie>,
+    ) : SmsVerifyResult()
+
+    data class WrongCode(val message: String) : SmsVerifyResult()
+    data class RequiresWebView(val reason: String) : SmsVerifyResult()
+}
 
 /**
  * 福州大学统一身份认证 SSO（sso.fzu.edu.cn）自动登录客户端。
@@ -18,15 +84,27 @@ object SsoLogin {
 
     private const val TAG = "SsoLogin"
 
-    const val SSO_BASE = "https://sso.fzu.edu.cn/login"
+    const val SSO_HOST = "sso.fzu.edu.cn"
+    const val SSO_ORIGIN = "https://$SSO_HOST"
+    const val SSO_BASE = "$SSO_ORIGIN/login"
     const val SERVICE =
         "https://yzsxg.fzu.edu.cn/livecloud/project/fzu/attn/oauth2/callback.action"
     const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    const val MOBILE_UA =
+        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     private const val ACCEPT =
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private val ALLOWED_TOKEN_HOSTS = setOf(SSO_HOST, "yzsxg.fzu.edu.cn")
 
-    private val ALLOWED_TOKEN_HOSTS = setOf("sso.fzu.edu.cn", "yzsxg.fzu.edu.cn")
+    /** 拼装带考勤服务回调参数的统一身份认证完整入口 URL。 */
+    fun buildLoginUrl(): String {
+        return SSO_BASE.toHttpUrl().newBuilder()
+            .addQueryParameter("service", SERVICE)
+            .build()
+            .toString()
+    }
 
     private val ERROR_CODE_REGEX = Regex("-?\\d+")
     private val LOCKED_REGEX = Regex("""锁定|冻结|过于频繁|次数|locked""", RegexOption.IGNORE_CASE)
@@ -42,13 +120,21 @@ object SsoLogin {
 
     /**
      * 使用学号密码完成 SSO 认证并从重定向链中提取晚点名免登 token（纯内存返回）。
+     *
+     * @param persistedCookies 上次交互认证保存的 sso.fzu.edu.cn 信任设备 Cookie（可为空）。
+     * @param onCookiesUpdated 登录成功后回调最新信任 Cookie 快照，供外层加密持久化。
      */
-    fun login(username: String, password: String): String {
+    fun login(
+        username: String,
+        password: String,
+        persistedCookies: List<PersistedSsoCookie> = emptyList(),
+        onCookiesUpdated: ((List<PersistedSsoCookie>) -> Unit)? = null,
+    ): String {
         require(username.isNotBlank() && password.isNotBlank()) {
             "学号和密码不能为空。"
         }
 
-        val cookieJar = SessionCookieJar()
+        val cookieJar = SessionCookieJar(toOkHttpCookies(persistedCookies))
         val getClient = AttnClient.sharedBaseHttpClient.newBuilder()
             .followRedirects(true)
             .followSslRedirects(true)
@@ -58,7 +144,7 @@ object SsoLogin {
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
 
-        // 1. 获取 SSO 登录页（提取 croypto + execution）
+        // 1. 获取 SSO 登录页（若信任态有效，可能会直接 302 拿到 token）
         Log.d(TAG, "获取学校 SSO 登录页")
         val loginPageUrl = SSO_BASE.toHttpUrl().newBuilder()
             .addQueryParameter("service", SERVICE)
@@ -70,19 +156,36 @@ object SsoLogin {
             .get()
             .build()
 
-        val (refererUrl, loginHtml) = getClient.newCall(getRequest).execute().use { resp ->
+        val (getRedirects, refererUrl, loginHtml) = getClient.newCall(getRequest).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw RuntimeException("学校 SSO 登录页返回 HTTP ${resp.code}。")
             }
-            resp.request.url.toString() to (resp.body?.string().orEmpty())
+            Triple(collectRedirectChain(resp), resp.request.url.toString(), resp.body?.string().orEmpty())
         }
 
-        if (!parseFieldOrNull(loginHtml, "captcha-url").isNullOrEmpty()) {
-            throw RuntimeException("学校要求验证码，请先在官方 App 或网页完成验证；未自动提交账号。")
+        // 若携带信任 Cookie 直接完成单点免登重定向，立即返回 token
+        for (url in getRedirects) {
+            val directToken = extractToken(url)
+            if (directToken != null) {
+                onCookiesUpdated?.invoke(exportSsoCookies(cookieJar))
+                return directToken
+            }
+        }
+
+        if (hasCaptchaChallenge(loginHtml)) {
+            throw InteractiveAuthRequiredException(
+                message = "学校要求图形或滑块验证，请在应用内完成认证。",
+                reason = InteractiveAuthRequiredException.Reason.CAPTCHA,
+            )
         }
         val loginType = parseFieldOrNull(loginHtml, "current-login-type").orEmpty()
-        if (loginType == "smsLogin") {
-            throw RuntimeException("SSO 登录未完成：" + loginFailureHint(loginHtml))
+        val ssoSecond = parseFieldOrNull(loginHtml, "sso-second").orEmpty()
+        if (loginType == "smsLogin" || ssoSecond.isNotEmpty()) {
+            throw InteractiveAuthRequiredException(
+                message = "学校要求短信认证，请在应用内完成验证。",
+                reason = InteractiveAuthRequiredException.Reason.SMS_OR_MFA,
+                maskedPhone = parseFieldOrNull(loginHtml, "phone-number").orEmpty(),
+            )
         }
 
         val croypto = requireField(loginHtml, "login-croypto")
@@ -109,7 +212,7 @@ object SsoLogin {
             .url(SSO_BASE)
             .header("User-Agent", UA)
             .header("Accept", ACCEPT)
-            .header("Origin", "https://sso.fzu.edu.cn")
+            .header("Origin", SSO_ORIGIN)
             .header("Referer", refererUrl)
             .post(formBody)
             .build()
@@ -128,6 +231,7 @@ object SsoLogin {
         for (url in redirectUrls) {
             val token = extractToken(url)
             if (token != null) {
+                onCookiesUpdated?.invoke(exportSsoCookies(cookieJar))
                 return token
             }
         }
@@ -140,7 +244,401 @@ object SsoLogin {
         if (errorCode != null && ERROR_CODE_REGEX.matches(errorCode)) {
             Log.d(TAG, "学校登录错误代码：$errorCode")
         }
+
+        // 判断是否命中需要交互认证的风控/短信/滑块场景
+        detectInteractiveChallenge(postHtml)?.let { throw it }
+
         throw RuntimeException("SSO 登录失败：" + loginFailureHint(postHtml))
+    }
+
+    /**
+     * 方案二前置探测：尝试建立原生短信验证会话。
+     * 若学校直接免登成功则返回凭证；若学校要求图形/滑块验证或无法拿到短信会话则自动指示切入方案一官方认证页。
+     */
+    fun prepareNativeSmsSession(
+        username: String,
+        password: String,
+        persistedCookies: List<PersistedSsoCookie> = emptyList(),
+    ): SmsPrepareResult {
+        val cookieJar = SessionCookieJar(toOkHttpCookies(persistedCookies))
+        val client = AttnClient.sharedBaseHttpClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .cookieJar(cookieJar)
+            .build()
+
+        val loginUrl = buildLoginUrl()
+        val getReq = Request.Builder()
+            .url(loginUrl)
+            .header("User-Agent", UA)
+            .header("Accept", ACCEPT)
+            .get()
+            .build()
+
+        val (getRedirects, firstReferer, firstHtml) = client.newCall(getReq).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                return SmsPrepareResult.RequiresWebView("学校认证页响应异常（HTTP ${resp.code}）")
+            }
+            Triple(collectRedirectChain(resp), resp.request.url.toString(), resp.body?.string().orEmpty())
+        }
+
+        for (u in getRedirects) {
+            val tok = extractToken(u)
+            if (tok != null) {
+                return SmsPrepareResult.AlreadyAuthenticated(tok, exportSsoCookies(cookieJar))
+            }
+        }
+
+        if (hasCaptchaChallenge(firstHtml)) {
+            return SmsPrepareResult.RequiresWebView("学校要求图形或滑块安全验证")
+        }
+
+        var workingHtml = firstHtml
+        var workingReferer = firstReferer
+        var isSecondAuth = parseFieldOrNull(firstHtml, "sso-second").orEmpty().isNotEmpty()
+
+        // 若未进入二步验证页且配置了账密，先走一次账密提交，触发准确的二次短信认证或直接完成认证
+        if (!isSecondAuth && username.isNotBlank() && password.isNotBlank()) {
+            val croypto = parseFieldOrNull(firstHtml, "login-croypto").orEmpty()
+            val execution = parseFieldOrNull(firstHtml, "login-page-flowkey").orEmpty()
+            if (croypto.isNotEmpty() && execution.isNotEmpty()) {
+                val formBody = FormBody.Builder()
+                    .add("type", "UsernamePassword")
+                    .add("_eventId", "submit")
+                    .add("geolocation", "")
+                    .add("execution", execution)
+                    .add("croypto", croypto)
+                    .add("username", username)
+                    .add("password", AesCrypto.encryptEcb(croypto, password))
+                    .add("captcha_code", "")
+                    .add("captcha_payload", AesCrypto.encryptEcb(croypto, "{}"))
+                    .build()
+                val postReq = Request.Builder()
+                    .url(SSO_BASE)
+                    .header("User-Agent", UA)
+                    .header("Accept", ACCEPT)
+                    .header("Origin", SSO_ORIGIN)
+                    .header("Referer", firstReferer)
+                    .post(formBody)
+                    .build()
+                val (postRedirects, postUrl, postHtml) = client.newCall(postReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return SmsPrepareResult.RequiresWebView("学校认证响应异常（HTTP ${resp.code}）")
+                    }
+                    Triple(collectRedirectChain(resp), resp.request.url.toString(), resp.body?.string().orEmpty())
+                }
+                for (u in postRedirects) {
+                    val tok = extractToken(u)
+                    if (tok != null) {
+                        return SmsPrepareResult.AlreadyAuthenticated(tok, exportSsoCookies(cookieJar))
+                    }
+                }
+                if (hasCaptchaChallenge(postHtml)) {
+                    return SmsPrepareResult.RequiresWebView("学校要求图形或滑块安全验证")
+                }
+                workingHtml = postHtml
+                workingReferer = postUrl
+                isSecondAuth = parseFieldOrNull(postHtml, "sso-second").orEmpty().isNotEmpty() ||
+                    parseFieldOrNull(postHtml, "current-login-type") == "smsLogin"
+            }
+        }
+
+        val execution = parseFieldOrNull(workingHtml, "login-page-flowkey").orEmpty()
+        if (execution.isEmpty()) {
+            return SmsPrepareResult.RequiresWebView("当前认证流程需在学校官方页面完成")
+        }
+        val croypto = parseFieldOrNull(workingHtml, "login-croypto").orEmpty()
+        var maskedPhone = parseFieldOrNull(workingHtml, "phone-number").orEmpty()
+        var realPhone = ""
+
+        // 尝试按学号查询学校绑定的手机号（公开无令牌接口，用于展示脱敏号码与触发短信）
+        if (username.isNotBlank()) {
+            val lookup = lookupBoundPhone(client, username)
+            if (lookup != null) {
+                if (lookup.first.isNotBlank()) realPhone = lookup.first
+                if (lookup.second.isNotBlank()) maskedPhone = lookup.second
+            }
+        }
+
+        return SmsPrepareResult.ReadyForNativeSms(
+            NativeSmsSession(
+                username = username,
+                phoneNumber = realPhone,
+                maskedPhone = maskedPhone.ifBlank { maskPhoneFallback(realPhone) },
+                execution = execution,
+                croypto = croypto,
+                refererUrl = workingReferer,
+                isSecondAuth = isSecondAuth,
+                cookieJar = cookieJar,
+            ),
+        )
+    }
+
+    /**
+     * 方案二发送短信验证码：调用学校直发接口；一旦触发 412 滑块/图形风控或下发异常，立刻返回 RequiresWebView。
+     */
+    fun sendNativeSmsCode(
+        session: NativeSmsSession,
+        phoneInput: String = "",
+    ): SmsSendResult {
+        val targetPhone = phoneInput.trim().ifBlank { session.phoneNumber.ifBlank { session.username } }
+        if (targetPhone.isBlank()) {
+            return SmsSendResult.Error("请输入绑定的手机号")
+        }
+
+        val client = AttnClient.sharedBaseHttpClient.newBuilder()
+            .readTimeout(15, TimeUnit.SECONDS)
+            .cookieJar(session.cookieJar)
+            .build()
+
+        val payload = JSONObject().apply {
+            put("phone", targetPhone)
+            put("businessNo", "0008")
+        }.toString()
+
+        val req = Request.Builder()
+            .url("$SSO_ORIGIN/api/protected/sms/publicNoToken/sendSmsCode")
+            .header("User-Agent", UA)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Origin", SSO_ORIGIN)
+            .header("Referer", session.refererUrl)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return SmsSendResult.RequiresWebView("学校要求安全验证，已切换至官方认证页")
+                }
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                    ?: return SmsSendResult.RequiresWebView("学校返回了需要网页处理的认证响应")
+                val code = json.optInt("code", -1)
+                val dataObj = json.optJSONObject("data")
+                val innerErrCode = dataObj?.optInt("errorCode", -1) ?: -1
+
+                when {
+                    code == 200 -> {
+                        val display = session.maskedPhone.ifBlank { maskPhoneFallback(targetPhone) }
+                        SmsSendResult.Sent(cooldownSeconds = 60, displayPhone = display)
+                    }
+                    code == 412 || innerErrCode == 8000068 -> {
+                        SmsSendResult.RequiresWebView("学校要求图形或滑块安全验证，已切换至官方认证页")
+                    }
+                    else -> {
+                        SmsSendResult.RequiresWebView("无法直接下发短信验证码，已切换至官方认证页")
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            SmsSendResult.RequiresWebView("直发短信请求未完成，已切换至官方认证页")
+        }
+    }
+
+    /**
+     * 方案二提交短信验证码并换取考勤免登 Token；验证码错误时提示重输，其余异常自动回退官方认证页。
+     */
+    fun verifyNativeSmsCode(
+        session: NativeSmsSession,
+        smsCode: String,
+        phoneInput: String = "",
+        trustDevice: Boolean = true,
+    ): SmsVerifyResult {
+        val code = smsCode.trim()
+        if (code.length < 4) {
+            return SmsVerifyResult.WrongCode("请输入完整的短信验证码")
+        }
+        val userField = phoneInput.trim().ifBlank { session.phoneNumber.ifBlank { session.username } }
+
+        val client = AttnClient.sharedBaseHttpClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .cookieJar(session.cookieJar)
+            .build()
+
+        val formBuilder = FormBody.Builder()
+            .add("type", "smsLogin")
+            .add("_eventId", "submit")
+            .add("geolocation", "")
+            .add("execution", session.execution)
+            .add("username", userField)
+            .add("password", code)
+            .add("captcha_code", "")
+            .add("trustDevice", trustDevice.toString())
+        if (session.croypto.isNotEmpty()) {
+            formBuilder.add("croypto", session.croypto)
+        }
+
+        val req = Request.Builder()
+            .url(SSO_BASE)
+            .header("User-Agent", UA)
+            .header("Accept", ACCEPT)
+            .header("Origin", SSO_ORIGIN)
+            .header("Referer", session.refererUrl)
+            .post(formBuilder.build())
+            .build()
+
+        return try {
+            val (redirects, html) = client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return SmsVerifyResult.RequiresWebView("认证响应异常，已切换至官方认证页")
+                }
+                collectRedirectChain(resp) to resp.body?.string().orEmpty()
+            }
+            for (u in redirects) {
+                val tok = extractToken(u)
+                if (tok != null) {
+                    return SmsVerifyResult.Success(tok, exportSsoCookies(session.cookieJar))
+                }
+            }
+            val errCode = parseFieldOrNull(html, "login-error-code").orEmpty()
+            if (errCode == "1320009") {
+                return SmsVerifyResult.WrongCode("验证码有误，请确认后重新输入")
+            }
+            SmsVerifyResult.RequiresWebView("请通过学校官方认证页完成本次验证")
+        } catch (_: Exception) {
+            SmsVerifyResult.RequiresWebView("认证提交超时或受限，已切换至官方认证页")
+        }
+    }
+
+    /**
+     * 将 WebView CookieManager 导出的 `k1=v1; k2=v2` Cookie 字符串解析为加密存储结构（有效期默认 15 天）。
+     */
+    fun parseWebViewCookieString(rawCookieHeader: String?): List<PersistedSsoCookie> {
+        if (rawCookieHeader.isNullOrBlank()) return emptyList()
+        val expiresAt = System.currentTimeMillis() + 15L * 24L * 60L * 60L * 1000L
+        return rawCookieHeader.split(';')
+            .mapNotNull { segment ->
+                val idx = segment.indexOf('=')
+                if (idx <= 0) return@mapNotNull null
+                val name = segment.substring(0, idx).trim()
+                val value = segment.substring(idx + 1).trim()
+                if (name.isEmpty() || value.isEmpty()) return@mapNotNull null
+                PersistedSsoCookie(
+                    name = name,
+                    value = value,
+                    domain = SSO_HOST,
+                    path = "/",
+                    expiresAt = expiresAt,
+                    secure = true,
+                    httpOnly = false,
+                )
+            }
+    }
+
+    private fun lookupBoundPhone(client: okhttp3.OkHttpClient, userId: String): Pair<String, String>? {
+        return try {
+            val encoded = URLEncoder.encode(userId.trim(), Charsets.UTF_8.name())
+            val req = Request.Builder()
+                .url("$SSO_ORIGIN/sso-extend/protected/api/aggregate/sms/publicNoToken/findTelByUserId/$encoded")
+                .header("User-Agent", UA)
+                .header("Accept", "application/json, text/plain, */*")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val json = JSONObject(resp.body?.string().orEmpty())
+                if (json.optInt("code", -1) != 200) return null
+                val data = json.optJSONObject("data") ?: return null
+                val tel = data.optString("tel", "").trim()
+                val maskTel = data.optString("maskTel", "").trim()
+                if (tel.isBlank() && maskTel.isBlank()) null else (tel to maskTel)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun maskPhoneFallback(phone: String): String {
+        val digits = phone.trim()
+        return if (digits.length == 11) {
+            "${digits.substring(0, 3)}****${digits.substring(7)}"
+        } else {
+            digits
+        }
+    }
+
+    private fun hasCaptchaChallenge(html: String): Boolean {
+        return !parseFieldOrNull(html, "captcha-url").isNullOrEmpty() ||
+            !parseFieldOrNull(html, "netEaseCaptchaId").isNullOrEmpty()
+    }
+
+    private fun detectInteractiveChallenge(html: String): InteractiveAuthRequiredException? {
+        if (hasCaptchaChallenge(html)) {
+            return InteractiveAuthRequiredException(
+                message = "学校要求图形或滑块验证，请在应用内完成认证。",
+                reason = InteractiveAuthRequiredException.Reason.CAPTCHA,
+            )
+        }
+        val loginType = parseFieldOrNull(html, "current-login-type").orEmpty()
+        val ssoSecond = parseFieldOrNull(html, "sso-second").orEmpty()
+        val maskedPhone = parseFieldOrNull(html, "phone-number").orEmpty()
+        if (loginType == "smsLogin" || ssoSecond.isNotEmpty()) {
+            return InteractiveAuthRequiredException(
+                message = "学校要求短信验证，请在应用内完成认证。",
+                reason = InteractiveAuthRequiredException.Reason.SMS_OR_MFA,
+                maskedPhone = maskedPhone,
+            )
+        }
+        val errCode = parseFieldOrNull(html, "login-error-code").orEmpty()
+        val errMsg = parseFieldOrNull(html, "login-error-msg").orEmpty()
+        val combined = "$errCode $errMsg"
+        return when {
+            errCode in setOf("1320007", "1320010") || CAPTCHA_REGEX.containsMatchIn(combined) ->
+                InteractiveAuthRequiredException(
+                    message = "学校要求验证码认证，请在应用内完成验证。",
+                    reason = InteractiveAuthRequiredException.Reason.CAPTCHA,
+                    maskedPhone = maskedPhone,
+                )
+            errCode in setOf("1030078", "1030099") ->
+                InteractiveAuthRequiredException(
+                    message = "学校要求选择登录身份，请在应用内完成认证。",
+                    reason = InteractiveAuthRequiredException.Reason.IDENTITY_SELECT,
+                )
+            errCode in setOf("1030028", "1330001") ->
+                InteractiveAuthRequiredException(
+                    message = "当前登录触发学校风控验证，请在应用内完成认证。",
+                    reason = InteractiveAuthRequiredException.Reason.RISK_CONTROL,
+                    maskedPhone = maskedPhone,
+                )
+            else -> null
+        }
+    }
+
+    private fun toOkHttpCookies(list: List<PersistedSsoCookie>): List<Cookie> {
+        val now = System.currentTimeMillis()
+        return list.mapNotNull { item ->
+            if (item.expiresAt <= now) return@mapNotNull null
+            runCatching {
+                Cookie.Builder()
+                    .name(item.name)
+                    .value(item.value)
+                    .domain(item.domain)
+                    .path(item.path.ifBlank { "/" })
+                    .expiresAt(item.expiresAt)
+                    .apply {
+                        if (item.secure) secure()
+                        if (item.httpOnly) httpOnly()
+                    }
+                    .build()
+            }.getOrNull()
+        }
+    }
+
+    private fun exportSsoCookies(cookieJar: SessionCookieJar): List<PersistedSsoCookie> {
+        return cookieJar.snapshotForDomain("fzu.edu.cn").map { c ->
+            PersistedSsoCookie(
+                name = c.name,
+                value = c.value,
+                domain = c.domain,
+                path = c.path,
+                expiresAt = c.expiresAt,
+                secure = c.secure,
+                httpOnly = c.httpOnly,
+            )
+        }
     }
 
     private fun collectRedirectChain(finalResponse: Response): List<HttpUrl> {

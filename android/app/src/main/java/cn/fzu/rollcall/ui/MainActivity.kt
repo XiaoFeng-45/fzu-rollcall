@@ -2,8 +2,10 @@ package cn.fzu.rollcall.ui
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import cn.fzu.rollcall.notify.LocalNotifier
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -75,6 +77,7 @@ class MainActivity : ComponentActivity() {
         if (!isOnboardingCompleted()) {
             startPermissionOnboarding()
         }
+        handleAuthIntent(intent)
 
         setContent {
             RollcallTheme {
@@ -94,6 +97,20 @@ class MainActivity : ComponentActivity() {
                     onDismiss = { handleOnboardingDismiss() },
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAuthIntent(intent)
+    }
+
+    private fun handleAuthIntent(intent: Intent?) {
+        val accountId = intent?.getStringExtra(LocalNotifier.EXTRA_OPEN_AUTH_ACCOUNT_ID)
+        if (!accountId.isNullOrBlank()) {
+            intent.removeExtra(LocalNotifier.EXTRA_OPEN_AUTH_ACCOUNT_ID)
+            viewModel.selectAccountAndStartAuth(accountId)
         }
     }
 

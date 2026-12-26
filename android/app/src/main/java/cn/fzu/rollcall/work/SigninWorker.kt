@@ -115,7 +115,8 @@ class SigninWorker(
             val coords = account.longitude to account.latitude
             val outcome = repo.runCheckin(account, coords)
             val notifyText = outcomeNotificationText(outcome) ?: continue
-            postSystemNotification(account.id, notifyText, multiAccount, account.displayName)
+            val authTargetId = if (outcome is CheckinOutcome.AuthRequired) account.id else null
+            postSystemNotification(account.id, notifyText, multiAccount, account.displayName, authTargetId)
         }
 
         return Result.success()
@@ -133,6 +134,7 @@ class SigninWorker(
         is CheckinOutcome.Skipped -> null
         is CheckinOutcome.VacationSkipped -> null
         CheckinOutcome.LocationOutOfRange -> CheckinRepository.LOCATION_OUT_OF_RANGE_MESSAGE
+        is CheckinOutcome.AuthRequired -> "需要短信验证，点此在应用内完成认证"
         is CheckinOutcome.NeedManualCheck -> "需要手动核实：${outcome.message}"
         is CheckinOutcome.Failed -> "签到失败：${outcome.message}"
     }
@@ -161,6 +163,7 @@ class SigninWorker(
         body: String,
         multiAccount: Boolean,
         displayName: String,
+        openAuthAccountId: String? = null,
     ) {
         val fullBody = formatWithAccount(body, multiAccount, displayName)
         LocalNotifier.notify(
@@ -168,7 +171,11 @@ class SigninWorker(
             title = NOTIFICATION_TITLE,
             body = fullBody,
             accountId = if (multiAccount) accountId else null,
-            isError = body.contains("失败") || body.contains("需要手动核实") || body.contains("未配置"),
+            isError = body.contains("失败") ||
+                body.contains("需要手动核实") ||
+                body.contains("未配置") ||
+                openAuthAccountId != null,
+            openAuthAccountId = openAuthAccountId,
         )
     }
 

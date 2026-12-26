@@ -97,6 +97,7 @@ fun HomeScreen(
     val referenceLocation by viewModel.referenceLocation.collectAsStateWithLifecycle()
     val todayStatus by viewModel.todayStatus.collectAsStateWithLifecycle()
     val statusError by viewModel.statusError.collectAsStateWithLifecycle()
+    val authRequiredMessage by viewModel.authRequiredMessage.collectAsStateWithLifecycle()
     val isRefreshingStatus by viewModel.isRefreshingStatus.collectAsStateWithLifecycle()
     val lastOutcome by viewModel.lastOutcome.collectAsStateWithLifecycle()
     val lastOutcomeTimeMillis by viewModel.lastOutcomeTimeMillis.collectAsStateWithLifecycle()
@@ -228,6 +229,7 @@ fun HomeScreen(
                 hasEnabledAccounts = enabledAccounts.isNotEmpty(),
                 todayStatus = todayStatus,
                 statusError = statusError,
+                authRequiredMessage = authRequiredMessage,
                 isRefreshingStatus = isRefreshingStatus,
                 lastOutcome = scopedLastOutcome,
                 lastOutcomeTimeMillis = scopedLastOutcomeTime,
@@ -243,6 +245,7 @@ fun HomeScreen(
                     lastSignedAccountId = currentAccountId
                     viewModel.signNow()
                 },
+                onStartInteractiveAuth = { viewModel.startInteractiveAuth(currentAccountId) },
                 onOpenAccountSettings = { onNavigateToSettingsSubPage(SettingsSubPage.ACCOUNTS) },
             )
         }
@@ -523,6 +526,7 @@ private fun HeroRollcallCard(
     hasEnabledAccounts: Boolean,
     todayStatus: TodayStatus?,
     statusError: String?,
+    authRequiredMessage: String?,
     isRefreshingStatus: Boolean,
     lastOutcome: CheckinOutcome?,
     lastOutcomeTimeMillis: Long?,
@@ -535,6 +539,7 @@ private fun HeroRollcallCard(
     isLocating: Boolean,
     onRefreshStatus: () -> Unit,
     onSignNow: () -> Unit,
+    onStartInteractiveAuth: () -> Unit,
     onOpenAccountSettings: () -> Unit,
 ) {
     val countdownText by countdownTextFlow.collectAsStateWithLifecycle()
@@ -559,10 +564,12 @@ private fun HeroRollcallCard(
         else -> null
     }
     val hasSkipReason = todayStatus != null && todayStatus.skipReason.isNotEmpty()
+    val needsInteractiveAuth = isAccountConfigured &&
+        (authRequiredMessage != null || lastOutcome is CheckinOutcome.AuthRequired)
     val hasErrorOutcome = lastOutcome is CheckinOutcome.Failed ||
         lastOutcome is CheckinOutcome.LocationOutOfRange ||
         lastOutcome is CheckinOutcome.NeedManualCheck ||
-        (isAccountConfigured && statusError != null)
+        (isAccountConfigured && statusError != null && !needsInteractiveAuth)
 
     val successPill = HeroPillStyle(
         container = statusColors.successContainer,
@@ -624,6 +631,14 @@ private fun HeroRollcallCard(
                 mainIsMono = false,
             )
         }
+        needsInteractiveAuth -> HeroSpec(
+            pill = waitingPill,
+            pillText = "需要认证",
+            kicker = "当前登录触发短信或安全验证",
+            mainText = "需完成短信认证",
+            mainIsMono = false,
+            mainAccentColor = statusColors.waiting,
+        )
         hasErrorOutcome -> {
             val isManualCheck = lastOutcome is CheckinOutcome.NeedManualCheck
             val reason = when (lastOutcome) {
@@ -680,6 +695,7 @@ private fun HeroRollcallCard(
         is CheckinOutcome.Skipped -> lastOutcome.reason
         is CheckinOutcome.VacationSkipped -> "命中假期 ${lastOutcome.rangeName}"
         CheckinOutcome.LocationOutOfRange -> "坐标不在签到范围内"
+        is CheckinOutcome.AuthRequired -> lastOutcome.message
         is CheckinOutcome.NeedManualCheck -> lastOutcome.message
         is CheckinOutcome.Failed -> lastOutcome.message
         null -> null
@@ -822,13 +838,13 @@ private fun HeroRollcallCard(
             }
 
             // 主操作 CTA（墨黑主色）
-            val ctaEnabled = needsAccountSetup || buttonEnabled
+            val ctaEnabled = needsAccountSetup || needsInteractiveAuth || buttonEnabled
             Button(
                 onClick = {
-                    if (needsAccountSetup) {
-                        onOpenAccountSettings()
-                    } else {
-                        onSignNow()
+                    when {
+                        needsAccountSetup -> onOpenAccountSettings()
+                        needsInteractiveAuth -> onStartInteractiveAuth()
+                        else -> onSignNow()
                     }
                 },
                 enabled = ctaEnabled,
@@ -873,12 +889,13 @@ private fun HeroRollcallCard(
                     val label = when {
                         !isAccountConfigured -> "配置账号"
                         !hasEnabledAccounts -> "启用账号"
+                        needsInteractiveAuth -> "立即验证"
                         matchedVacation != null -> "假期跳过中"
                         !inWindow -> "等待窗口开启"
                         isSchoolSigned -> "重新核查"
                         else -> "立即签到"
                     }
-                    if (buttonEnabled && !isSchoolSigned) {
+                    if (buttonEnabled && !isSchoolSigned && !needsInteractiveAuth) {
                         Icon(
                             imageVector = Icons.Rounded.Check,
                             contentDescription = null,
@@ -1131,6 +1148,7 @@ private fun TodayResultCard(
         is CheckinOutcome.Skipped -> "已跳过"
         is CheckinOutcome.VacationSkipped -> "假期跳过"
         CheckinOutcome.LocationOutOfRange -> "位置越界"
+        is CheckinOutcome.AuthRequired -> "需短信认证"
         is CheckinOutcome.NeedManualCheck -> "需核实"
         is CheckinOutcome.Failed -> "失败"
         null -> when (todayAccountRecord?.state) {
@@ -1160,6 +1178,8 @@ private fun TodayResultCard(
             todayAccountRecord?.state == CheckinRecord.STATE_SUCCESS ||
             todayStatus?.state == CheckinRecord.STATE_SUCCESS ->
             Triple(statusColors.successContainer, statusColors.onSuccessContainer, "已签到")
+        lastOutcome is CheckinOutcome.AuthRequired ->
+            Triple(statusColors.waitingContainer, statusColors.onWaitingContainer, "待认证")
         lastOutcome is CheckinOutcome.NeedManualCheck ||
             todayAccountRecord?.state == CheckinRecord.STATE_PROCESSING ||
             todayStatus?.state == CheckinRecord.STATE_PROCESSING ->
@@ -1183,7 +1203,8 @@ private fun TodayResultCard(
             todayAccountRecord?.state == CheckinRecord.STATE_SUCCESS ||
             todayStatus?.state == CheckinRecord.STATE_SUCCESS ->
             statusColors.success
-        lastOutcome is CheckinOutcome.NeedManualCheck ||
+        lastOutcome is CheckinOutcome.AuthRequired ||
+            lastOutcome is CheckinOutcome.NeedManualCheck ||
             todayAccountRecord?.state == CheckinRecord.STATE_PROCESSING ||
             todayStatus?.state == CheckinRecord.STATE_PROCESSING ->
             statusColors.waiting

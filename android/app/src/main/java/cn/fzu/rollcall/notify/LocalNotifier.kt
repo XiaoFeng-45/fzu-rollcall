@@ -36,6 +36,7 @@ object LocalNotifier {
 
     const val RESULT_CHANNEL_ID = "rollcall_result"
     const val FOREGROUND_CHANNEL_ID = "rollcall_foreground"
+    const val EXTRA_OPEN_AUTH_ACCOUNT_ID = "extra_open_auth_account_id"
 
     private const val BASE_NOTIFICATION_ID = 2100
     private const val FOREGROUND_NOTIFICATION_ID = 2000
@@ -106,6 +107,7 @@ object LocalNotifier {
         accountId: String? = null,
         isError: Boolean = false,
         popup: Boolean = true,
+        openAuthAccountId: String? = null,
     ) {
         val store = SecureStore(context)
         if (!store.getLocalNotifyEnabled()) return
@@ -142,20 +144,31 @@ object LocalNotifier {
                 if (isError) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT,
             )
             .setAutoCancel(true)
-            .setContentIntent(contentIntent(context))
+            .setContentIntent(contentIntent(context, openAuthAccountId))
             .build()
 
         val idOffset = accountId?.let { AccountConfig.ALL_IDS.indexOf(it) }?.coerceAtLeast(0) ?: 0
         runCatching { manager.notify(BASE_NOTIFICATION_ID + idOffset, notification) }
     }
 
-    private fun contentIntent(context: Context): PendingIntent {
+    private fun contentIntent(
+        context: Context,
+        openAuthAccountId: String? = null,
+    ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (!openAuthAccountId.isNullOrBlank()) {
+                putExtra(EXTRA_OPEN_AUTH_ACCOUNT_ID, openAuthAccountId)
+            }
+        }
+        val reqCode = if (openAuthAccountId.isNullOrBlank()) {
+            FOREGROUND_NOTIFICATION_ID
+        } else {
+            BASE_NOTIFICATION_ID + 100 + AccountConfig.ALL_IDS.indexOf(openAuthAccountId).coerceAtLeast(0)
         }
         return PendingIntent.getActivity(
             context,
-            FOREGROUND_NOTIFICATION_ID,
+            reqCode,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )

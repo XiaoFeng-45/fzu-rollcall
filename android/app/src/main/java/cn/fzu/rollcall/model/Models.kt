@@ -73,3 +73,16 @@ data class TodayStatus(
     val skipReason: String,
     val initData: Map<String, Any?>,
 )
+
+/**
+ * 加密持久化保存的学校 SSO 信任设备 Cookie（仅限 sso.fzu.edu.cn 域，用于减少重复短信风控）。
+ */
+data class PersistedSsoCookie(
+    val name: String,
+    val value: String,
+    val domain: String,
+    val path: String = "/",
+    val expiresAt: Long = Long.MAX_VALUE,
+    val secure: Boolean = true,
+    val httpOnly: Boolean = false,
+)

@@ -4,8 +4,10 @@
 
 ![Platform](https://img.shields.io/badge/Android-8.0%2B-171719?style=flat-square)
 ![Stack](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-171719?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v1.0.0-12704A?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v1.1.0-12704A?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-555555?style=flat-square)
+
+> 版本迭代记录见 [更新日志（CHANGELOG.md）](./CHANGELOG.md)
 
 ---
 
@@ -21,7 +23,7 @@
 
 | 平台 | 目录 | 状态 | 说明 |
 |---|---|---|---|
-| **Android** | [`android/`](./android) | ✅ 已发布（v1.0.0） | Kotlin + Jetpack Compose，支持离线校园地图与精确闹钟自动签到 |
+| **Android** | [`android/`](./android) | ✅ 已发布（v1.1.0） | Kotlin + Jetpack Compose，支持离线校园地图、应用内短信认证与精确闹钟自动签到 |
 | **macOS** | `macos/` | 🗓 计划中 | 菜单栏常驻与定时提醒 |
 | **Windows** | `windows/` | 🗓 计划中 | 系统托盘自动调度 |
 | **iOS** | `ios/` | 🗓 计划中 | 原生界面与快捷提醒 |
@@ -34,7 +36,8 @@
 - **离线旗山校园地图选点**：内置福州大学旗山校区 168 个真实建筑与宿舍的 GCJ-02 矢量地图，支持配置个人高德 Key、一键获取当前位置或手动填写坐标。
 - **多重防重与安全校验**：提交前先查今日任务（已签到不重复提交），并严格校验配置坐标是否落在学校返回的签到范围内；提交后最多复查 3 次确认状态，只查不重发。
 - **多账号 & 假期跳过**：支持最多 3 个账号独立配置与启停；支持按北京时间设置离校假期区间，命中当天不登录、不签到。
-- **本地加密存储**：学号、密码、Token 存入 Android `EncryptedSharedPreferences`（AES256-GCM），登录会话令牌仅驻留内存，不落盘、不输出日志、禁用云备份。
+- **应用内混合短信认证（v1.1.0 新增）**：非校园网触发短信验证时无需切电脑，直接在 App 内优先通过原生弹窗完成验证；遇滑块/图形风控自动切入内嵌官方认证页（支持一键切换手机版/电脑版），通过后自动保存凭证与信任设备状态。
+- **本地加密存储**：学号、密码、Token 及信任设备 Cookie 存入 Android `EncryptedSharedPreferences`（AES256-GCM），不输出日志、禁用云备份。
 - **性能优化**：Release 模式启用 R8 代码/资源裁剪与 ART Baseline Profile，结合 OkHttp 连接池复用、内存态会话缓存与并发定位竞速。
 
 ---
@@ -89,7 +92,7 @@
 
 ## 常见问题
 
-- **为什么账号签到失败，提示需要认证？** 大概率是没连校园网的问题，需要短信验证。首次可以用 PC 端（手机没测试过）打开 https://yzsxg.fzu.edu.cn/ ，将自己账号登陆，先过一次短信验证就可以认证成功进行签到了。经测试验证一次后大约可以持续十五天，看账号风控程度。
+- **为什么账号签到失败，提示需要认证？** 大概率是没连校园网的问题，需要短信验证。v1.1.0 起可直接在 App 首页点击「立即验证」或在 **设置 → 账号管理** 点「短信验证」完成认证（也可在 PC 端打开 https://yzsxg.fzu.edu.cn/ 过一次短信验证）。经测试验证一次后大约可以持续十五天，看账号风控程度。
 - **提示「配置坐标未命中签到范围」？** 说明保存的坐标未落在学校当天划定的围栏内，请重新在「校园地图」选点并确认坐标为 GCJ-02。
 - **提示「需要手动核实」？** 表示签到请求已发出，但连续 3 次复查仍未拿到最终成功状态（常见于学校服务器高峰波动）。为防重复提交，App 不会重发，请打开官方 App 核对。
 - **高德地图页面打不开？** 默认内置的离线校园地图可直接使用；仅在切换到高德 3D 地图时需要在页内或 `android/local.properties` 填入绑定包名 `cn.fzu.rollcall` 的个人 Key。
@@ -124,6 +127,7 @@ cd fzu-rollcall/android
 fzu-rollcall/
 ├── .github/workflows/android.yml      # GitHub Actions 云端自动构建 Android Release APK
 ├── docs/preview-home.png              # 主界面预览图
+├── CHANGELOG.md                       # 版本更新日志
 ├── LICENSE                            # MIT 开源协议
 ├── README.md                          # 多端路线图与使用教程
 └── android/                           # Android 原生工程根目录

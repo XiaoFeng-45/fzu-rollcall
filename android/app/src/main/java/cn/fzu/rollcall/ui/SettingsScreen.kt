@@ -274,10 +274,14 @@ fun SettingsScreen(
                                 AccountConfigCard(
                                     account = account,
                                     canRemove = account.id != AccountConfig.ID_PRIMARY,
+                                    isTrustedSession = viewModel.isAccountTrusted(account.id),
                                     onToggleEnabled = { enabled ->
                                         viewModel.setAccountEnabled(account.id, enabled)
                                     },
                                     onSaveAccount = { updated -> viewModel.saveAccount(updated) },
+                                    onStartSmsAuth = {
+                                        viewModel.startInteractiveAuth(account.id)
+                                    },
                                     onRemoveAccount = {
                                         val removed = viewModel.removeAccount(account.id)
                                         onShowMessage(
@@ -689,8 +693,10 @@ private fun SettingsSubPageContainer(
 private fun AccountConfigCard(
     account: AccountConfig,
     canRemove: Boolean,
+    isTrustedSession: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onSaveAccount: (AccountConfig) -> List<String>,
+    onStartSmsAuth: () -> Unit,
     onRemoveAccount: () -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
@@ -782,7 +788,11 @@ private fun AccountConfigCard(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = if (account.enabled) "已启用" else "已停用",
+                            text = when {
+                                !account.enabled -> "已停用"
+                                isTrustedSession -> "已启用 · 已信任设备"
+                                else -> "已启用"
+                            },
                             fontSize = 12.sp,
                             color = if (account.enabled) {
                                 statusColors.success
@@ -877,26 +887,49 @@ private fun AccountConfigCard(
                     Spacer(modifier = Modifier.weight(1f))
                 }
 
-                Button(
-                    onClick = {
-                        val candidate = account.copy(
-                            token = tokenText.trim(),
-                            username = usernameText.trim(),
-                            password = passwordText,
-                        )
-                        val result = onSaveAccount(candidate)
-                        errors = result
-                        if (result.isEmpty()) {
-                            onShowMessage("已保存账号")
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    elevation = ButtonDefaults.buttonElevation(
-                        defaultElevation = 0.dp,
-                        pressedElevation = 0.dp,
-                    ),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("保存", fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(
+                        onClick = {
+                            val candidate = account.copy(
+                                token = tokenText.trim(),
+                                username = usernameText.trim(),
+                                password = passwordText,
+                            )
+                            if (candidate.username.isNotBlank() && candidate.password.isNotBlank()) {
+                                onSaveAccount(candidate)
+                            }
+                            onStartSmsAuth()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, RollcallTheme.hairline),
+                    ) {
+                        Text("短信验证", fontWeight = FontWeight.Medium)
+                    }
+
+                    Button(
+                        onClick = {
+                            val candidate = account.copy(
+                                token = tokenText.trim(),
+                                username = usernameText.trim(),
+                                password = passwordText,
+                            )
+                            val result = onSaveAccount(candidate)
+                            errors = result
+                            if (result.isEmpty()) {
+                                onShowMessage("已保存账号")
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        elevation = ButtonDefaults.buttonElevation(
+                            defaultElevation = 0.dp,
+                            pressedElevation = 0.dp,
+                        ),
+                    ) {
+                        Text("保存", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }

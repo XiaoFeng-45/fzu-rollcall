@@ -15,18 +15,29 @@ import cn.fzu.rollcall.location.LocationProvider
 import cn.fzu.rollcall.location.LocationResult
 import cn.fzu.rollcall.model.AccountConfig
 import cn.fzu.rollcall.model.CheckinRecord
+import cn.fzu.rollcall.model.PersistedSsoCookie
 import cn.fzu.rollcall.model.TodayStatus
 import cn.fzu.rollcall.model.VacationRange
+import cn.fzu.rollcall.network.InteractiveAuthRequiredException
+import cn.fzu.rollcall.network.NativeSmsSession
+import cn.fzu.rollcall.network.SmsPrepareResult
+import cn.fzu.rollcall.network.SmsSendResult
+import cn.fzu.rollcall.network.SmsVerifyResult
+import cn.fzu.rollcall.network.SsoLogin
 import cn.fzu.rollcall.notify.LocalNotification
 import cn.fzu.rollcall.notify.LocalNotifier
 import cn.fzu.rollcall.work.SigninScheduler
 import cn.fzu.rollcall.work.SigninWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -39,6 +50,33 @@ import java.time.Duration
 import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.util.Locale
+
+/**
+ * 应用内混合短信认证交互状态（方案二原生弹窗优先 + 方案一内嵌官方页自动兜底）。
+ */
+sealed class SmsAuthUiState {
+    data object Hidden : SmsAuthUiState()
+    data class Preparing(val accountId: String, val accountName: String) : SmsAuthUiState()
+    data class NativeSheet(
+        val accountId: String,
+        val accountName: String,
+        val session: NativeSmsSession,
+        val isSendingSms: Boolean = false,
+        val isVerifying: Boolean = false,
+        val cooldownSeconds: Int = 0,
+        val smsSentNotice: String? = null,
+        val errorMessage: String? = null,
+    ) : SmsAuthUiState()
+
+    data class EmbeddedWebView(
+        val accountId: String,
+        val accountName: String,
+        val username: String,
+        val password: String,
+        val fallbackNotice: String? = null,
+        val desktopMode: Boolean = false,
+    ) : SmsAuthUiState()
+}
 
 /**
  * 主界面与设置页共享 ViewModel。
@@ -85,6 +123,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _statusError = MutableStateFlow<String?>(null)
     val statusError: StateFlow<String?> = _statusError.asStateFlow()
+
+    private val _authRequiredMessage = MutableStateFlow<String?>(null)
+    val authRequiredMessage: StateFlow<String?> = _authRequiredMessage.asStateFlow()
+
+    private val _smsAuthState = MutableStateFlow<SmsAuthUiState>(SmsAuthUiState.Hidden)
+    val smsAuthState: StateFlow<SmsAuthUiState> = _smsAuthState.asStateFlow()
+
+    private val _authToastEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val authToastEvents: SharedFlow<String> = _authToastEvents.asSharedFlow()
+
+    private var smsCooldownJob: Job? = null
+    private var smsAuthJob: Job? = null
 
     private val _isRefreshingStatus = MutableStateFlow(false)
     val isRefreshingStatus: StateFlow<Boolean> = _isRefreshingStatus.asStateFlow()
@@ -203,6 +253,255 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _todayStatus.value = null
         _statusError.value = null
+        _authRequiredMessage.value = null
+        refreshStatus()
+    }
+
+    /** 供系统通知点击直达：切换到目标账号并启动混合短信认证。 */
+    fun selectAccountAndStartAuth(accountId: String) {
+        if (accountId in AccountConfig.ALL_IDS) {
+            _currentAccountId.value = accountId
+        }
+        startInteractiveAuth(accountId.takeIf { it in AccountConfig.ALL_IDS } ?: _currentAccountId.value)
+    }
+
+    fun isAccountTrusted(accountId: String): Boolean {
+        val trustedAt = secureStore.getSsoTrustedAtMillis(accountId)
+        if (trustedAt <= 0L) return false
+        val fifteenDaysMs = 15L * 24L * 60L * 60L * 1000L
+        return System.currentTimeMillis() - trustedAt < fifteenDaysMs
+    }
+
+    /**
+     * 启动混合短信认证流程：优先探测原生直发短信弹窗（方案二）；若触发滑块/图形风控或无法直发，
+     * 自动无缝切入内嵌学校官方认证页（方案一）。
+     */
+    fun startInteractiveAuth(
+        accountId: String = _currentAccountId.value,
+        preferWebView: Boolean = false,
+    ) {
+        smsAuthJob?.cancel()
+        smsCooldownJob?.cancel()
+        smsAuthJob = viewModelScope.launch {
+            val account = withContext(Dispatchers.IO) { secureStore.loadAccount(accountId) }
+            val displayName = account.displayName.ifBlank { AccountConfig.defaultDisplayName(accountId) }
+            if (preferWebView) {
+                _smsAuthState.value = SmsAuthUiState.EmbeddedWebView(
+                    accountId = account.id,
+                    accountName = displayName,
+                    username = account.username,
+                    password = account.password,
+                )
+                return@launch
+            }
+
+            _smsAuthState.value = SmsAuthUiState.Preparing(account.id, displayName)
+            val prepareResult = try {
+                withContext(Dispatchers.IO) {
+                    SsoLogin.prepareNativeSmsSession(
+                        username = account.username,
+                        password = account.password,
+                        persistedCookies = secureStore.loadSsoCookies(account.id),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                SmsPrepareResult.RequiresWebView("请通过学校官方认证页完成验证")
+            }
+
+            when (prepareResult) {
+                is SmsPrepareResult.AlreadyAuthenticated -> {
+                    finishInteractiveAuth(
+                        accountId = account.id,
+                        token = prepareResult.token,
+                        cookies = prepareResult.cookies,
+                        toastText = "认证有效，已自动刷新状态",
+                    )
+                }
+
+                is SmsPrepareResult.ReadyForNativeSms -> {
+                    _smsAuthState.value = SmsAuthUiState.NativeSheet(
+                        accountId = account.id,
+                        accountName = displayName,
+                        session = prepareResult.session,
+                    )
+                }
+
+                is SmsPrepareResult.RequiresWebView -> {
+                    _smsAuthState.value = SmsAuthUiState.EmbeddedWebView(
+                        accountId = account.id,
+                        accountName = displayName,
+                        username = account.username,
+                        password = account.password,
+                        fallbackNotice = prepareResult.reason,
+                    )
+                }
+            }
+        }
+    }
+
+    /** 方案二：在原生弹窗中请求发送短信验证码；遇到 412 风控或失败时自动切入官方认证页。 */
+    fun sendNativeSms(phoneInput: String) {
+        val current = _smsAuthState.value as? SmsAuthUiState.NativeSheet ?: return
+        if (current.isSendingSms || current.cooldownSeconds > 0) return
+
+        _smsAuthState.value = current.copy(isSendingSms = true, errorMessage = null)
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                SsoLogin.sendNativeSmsCode(current.session, phoneInput)
+            }
+            val latest = _smsAuthState.value as? SmsAuthUiState.NativeSheet ?: return@launch
+            when (result) {
+                is SmsSendResult.Sent -> {
+                    _smsAuthState.value = latest.copy(
+                        isSendingSms = false,
+                        cooldownSeconds = result.cooldownSeconds,
+                        smsSentNotice = "验证码已发送",
+                        errorMessage = null,
+                    )
+                    startSmsCooldownTicker(result.cooldownSeconds)
+                }
+
+                is SmsSendResult.Error -> {
+                    _smsAuthState.value = latest.copy(
+                        isSendingSms = false,
+                        errorMessage = result.message,
+                    )
+                }
+
+                is SmsSendResult.RequiresWebView -> {
+                    switchAuthToWebView(fallbackNotice = result.reason)
+                }
+            }
+        }
+    }
+
+    /** 方案二：提交 6 位验证码；验证码错误提示重输，其余异常自动切入官方认证页。 */
+    fun verifyNativeSms(code: String, phoneInput: String, trustDevice: Boolean) {
+        val current = _smsAuthState.value as? SmsAuthUiState.NativeSheet ?: return
+        if (current.isVerifying) return
+
+        _smsAuthState.value = current.copy(isVerifying = true, errorMessage = null)
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                SsoLogin.verifyNativeSmsCode(
+                    session = current.session,
+                    smsCode = code,
+                    phoneInput = phoneInput,
+                    trustDevice = trustDevice,
+                )
+            }
+            val latest = _smsAuthState.value as? SmsAuthUiState.NativeSheet ?: return@launch
+            when (result) {
+                is SmsVerifyResult.Success -> {
+                    finishInteractiveAuth(
+                        accountId = latest.accountId,
+                        token = result.token,
+                        cookies = result.cookies,
+                        toastText = "短信认证成功，已保存凭证",
+                    )
+                }
+
+                is SmsVerifyResult.WrongCode -> {
+                    _smsAuthState.value = latest.copy(
+                        isVerifying = false,
+                        errorMessage = result.message,
+                    )
+                }
+
+                is SmsVerifyResult.RequiresWebView -> {
+                    switchAuthToWebView(fallbackNotice = result.reason)
+                }
+            }
+        }
+    }
+
+    /** 从原生弹窗手动或自动切入方案一内嵌官方认证页。 */
+    fun switchAuthToWebView(fallbackNotice: String? = null) {
+        smsCooldownJob?.cancel()
+        val targetId = when (val cur = _smsAuthState.value) {
+            is SmsAuthUiState.NativeSheet -> cur.accountId
+            is SmsAuthUiState.Preparing -> cur.accountId
+            is SmsAuthUiState.EmbeddedWebView -> cur.accountId
+            SmsAuthUiState.Hidden -> _currentAccountId.value
+        }
+        viewModelScope.launch {
+            val account = withContext(Dispatchers.IO) { secureStore.loadAccount(targetId) }
+            val displayName = account.displayName.ifBlank { AccountConfig.defaultDisplayName(targetId) }
+            _smsAuthState.value = SmsAuthUiState.EmbeddedWebView(
+                accountId = account.id,
+                accountName = displayName,
+                username = account.username,
+                password = account.password,
+                fallbackNotice = fallbackNotice,
+                desktopMode = false,
+            )
+        }
+    }
+
+    /** 切换内嵌官方认证页的手机版 / 电脑版模式。 */
+    fun toggleAuthWebViewDesktopMode() {
+        val current = _smsAuthState.value as? SmsAuthUiState.EmbeddedWebView ?: return
+        _smsAuthState.value = current.copy(desktopMode = !current.desktopMode)
+    }
+
+    /** 方案一内嵌官方认证页捕获到免登 Token 后的自动回填处理。 */
+    fun completeWebViewAuth(accountId: String, token: String, rawSsoCookies: String?) {
+        viewModelScope.launch {
+            val cookies = SsoLogin.parseWebViewCookieString(rawSsoCookies)
+            finishInteractiveAuth(
+                accountId = accountId,
+                token = token,
+                cookies = cookies,
+                toastText = "认证成功，已保存凭证并刷新状态",
+            )
+        }
+    }
+
+    fun dismissInteractiveAuth() {
+        smsAuthJob?.cancel()
+        smsCooldownJob?.cancel()
+        _smsAuthState.value = SmsAuthUiState.Hidden
+    }
+
+    private fun startSmsCooldownTicker(initialSeconds: Int) {
+        smsCooldownJob?.cancel()
+        smsCooldownJob = viewModelScope.launch {
+            var remaining = initialSeconds
+            while (remaining > 0 && isActive) {
+                delay(1_000L)
+                remaining -= 1
+                val cur = _smsAuthState.value as? SmsAuthUiState.NativeSheet ?: break
+                _smsAuthState.value = cur.copy(cooldownSeconds = remaining)
+            }
+        }
+    }
+
+    private suspend fun finishInteractiveAuth(
+        accountId: String,
+        token: String,
+        cookies: List<PersistedSsoCookie>,
+        toastText: String,
+    ) {
+        smsCooldownJob?.cancel()
+        withContext(Dispatchers.IO) {
+            repository.applyInteractiveAuthSuccess(accountId, token, cookies)
+            val all = loadAllAccounts()
+            val visible = secureStore.loadVisibleAccounts()
+            _accounts.value = all
+            _visibleAccounts.value = visible
+            if (accountId == _currentAccountId.value) {
+                all.firstOrNull { it.id == accountId }?.let { _referenceLocation.value = it }
+            }
+        }
+        _authRequiredMessage.value = null
+        _statusError.value = null
+        if (_lastOutcome.value is CheckinOutcome.AuthRequired) {
+            _lastOutcome.value = null
+        }
+        _smsAuthState.value = SmsAuthUiState.Hidden
+        _authToastEvents.tryEmit(toastText)
         refreshStatus()
     }
 
@@ -225,6 +524,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isRefreshingStatus.value = true
             _statusError.value = null
+            _authRequiredMessage.value = null
             try {
                 val account = withContext(Dispatchers.IO) {
                     secureStore.loadAccount(_currentAccountId.value)
@@ -234,6 +534,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _todayStatus.value = status
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: InteractiveAuthRequiredException) {
+                _authRequiredMessage.value = e.message ?: "需要完成短信验证"
+                _statusError.value = null
             } catch (e: Exception) {
                 _statusError.value = e.message ?: "状态查询失败，请打开智汇福大核实。"
             } finally {
@@ -312,6 +615,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val outcome = repository.runCheckin(account, coords)
                 _lastOutcome.value = outcome
                 _lastOutcomeTimeMillis.value = System.currentTimeMillis()
+                if (outcome is CheckinOutcome.AuthRequired) {
+                    _authRequiredMessage.value = outcome.message
+                }
 
                 if (outcome is CheckinOutcome.Success || outcome is CheckinOutcome.AlreadyDone) {
                     try {
@@ -386,9 +692,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveAccount(config: AccountConfig): List<String> {
         val errors = AppConfig.validateCredentials(config)
         if (errors.isNotEmpty()) return errors
+        val previous = secureStore.loadAccount(config.id)
+        if (previous.username.isNotBlank() && previous.username != config.username) {
+            secureStore.clearSsoCookies(config.id)
+        }
         secureStore.saveAccount(config)
         secureStore.setAccountAdded(config.id, true)
         repository.invalidateSessionToken(config.id)
+        _authRequiredMessage.value = null
         reloadAccountsState()
         rescheduleAsync()
         return emptyList()

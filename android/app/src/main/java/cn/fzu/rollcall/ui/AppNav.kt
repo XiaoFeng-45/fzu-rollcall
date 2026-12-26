@@ -154,11 +154,18 @@ fun AppNav(
 
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
+    val smsAuthState by viewModel.smsAuthState.collectAsStateWithLifecycle()
 
     val showSnackbar: (String) -> Unit = { message ->
         coroutineScope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.authToastEvents.collect { msg ->
+            showSnackbar(msg)
         }
     }
 
@@ -419,6 +426,21 @@ fun AppNav(
                 contentColor = MaterialTheme.colorScheme.onPrimary,
             )
         }
+
+        // 应用内混合短信认证浮层（原生短信弹窗优先 + 内嵌官方认证页兜底）
+        SmsAuthHostOverlay(
+            authState = smsAuthState,
+            onDismiss = { viewModel.dismissInteractiveAuth() },
+            onSendNativeSms = { phone -> viewModel.sendNativeSms(phone) },
+            onVerifyNativeSms = { code, phone, trust ->
+                viewModel.verifyNativeSms(code, phone, trust)
+            },
+            onSwitchToWebView = { viewModel.switchAuthToWebView() },
+            onToggleDesktopMode = { viewModel.toggleAuthWebViewDesktopMode() },
+            onWebViewAuthCaptured = { accountId, token, cookies ->
+                viewModel.completeWebViewAuth(accountId, token, cookies)
+            },
+        )
     }
 }
 

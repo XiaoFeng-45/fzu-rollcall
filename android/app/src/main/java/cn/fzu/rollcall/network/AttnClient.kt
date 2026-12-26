@@ -363,10 +363,15 @@ class AttnClient(
 }
 
 /**
- * 进程内存态 CookieJar：仅绑定单次会话生命周期，不落盘持久化。
+ * 进程内存态 CookieJar：支持预载加密持久化的信任设备 Cookie，并在认证完成后导出快照。
  */
-internal class SessionCookieJar : CookieJar {
-    private val store = mutableListOf<Cookie>()
+internal class SessionCookieJar(
+    initialCookies: List<Cookie> = emptyList(),
+) : CookieJar {
+    private val store = mutableListOf<Cookie>().apply {
+        val now = System.currentTimeMillis()
+        addAll(initialCookies.filter { it.expiresAt > now })
+    }
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
@@ -385,6 +390,13 @@ internal class SessionCookieJar : CookieJar {
         val now = System.currentTimeMillis()
         store.removeAll { it.expiresAt <= now }
         return store.filter { it.matches(url) }
+    }
+
+    @Synchronized
+    fun snapshotForDomain(domainSuffix: String): List<Cookie> {
+        val now = System.currentTimeMillis()
+        store.removeAll { it.expiresAt <= now }
+        return store.filter { it.domain.endsWith(domainSuffix, ignoreCase = true) }
     }
 }
 

@@ -8,6 +8,7 @@ import cn.fzu.rollcall.data.SecureStore
 import cn.fzu.rollcall.data.parseWindowTimeOrNull
 import cn.fzu.rollcall.model.AccountConfig
 import cn.fzu.rollcall.model.CheckinRecord
+import cn.fzu.rollcall.model.PersistedSsoCookie
 import cn.fzu.rollcall.model.TodayStatus
 import cn.fzu.rollcall.model.VacationRange
 import cn.fzu.rollcall.network.AttnClient
@@ -15,6 +16,7 @@ import cn.fzu.rollcall.network.AuthenticationError
 import cn.fzu.rollcall.network.CheckinAlreadyDoneException
 import cn.fzu.rollcall.network.CheckinFailedException
 import cn.fzu.rollcall.network.CheckinSkippedException
+import cn.fzu.rollcall.network.InteractiveAuthRequiredException
 import cn.fzu.rollcall.network.NeedManualCheckException
 import cn.fzu.rollcall.network.SsoLogin
 import cn.fzu.rollcall.network.doCheckin
@@ -44,6 +46,7 @@ sealed class CheckinOutcome {
     data class Skipped(val reason: String) : CheckinOutcome()
     data class VacationSkipped(val rangeName: String) : CheckinOutcome()
     data object LocationOutOfRange : CheckinOutcome()
+    data class AuthRequired(val message: String, val maskedPhone: String = "") : CheckinOutcome()
     data class NeedManualCheck(val message: String) : CheckinOutcome()
     data class Failed(val message: String) : CheckinOutcome()
 }
@@ -110,13 +113,15 @@ class CheckinRepository(
     }
 
     /**
-     * 对应 main.py --status：只登录并查询学校状态，不提交签到。
+     * 仅登录并查询今日学校晚点名状态，不提交签到。
      */
     suspend fun queryStatusOnly(account: AccountConfig): TodayStatus {
         return try {
             val (_, status) = queryWithLogin(account)
             status
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: InteractiveAuthRequiredException) {
             throw e
         } catch (e: AuthenticationError) {
             throw AuthenticationError(e.message ?: "认证失败，请更新 token 或配置学号密码。")
@@ -126,9 +131,8 @@ class CheckinRepository(
     }
 
     /**
-     * 对应 main.py run() 全流程：假期 → 窗口等待与校验 → 登录查状态 → check/clockIn → 3 次复查确认 → 写历史。
-     * 注意：location 参数是账号在设置里配置的坐标（与工作流 config.yaml 的 checkin 坐标一致），
-     * 不是实时 GPS；doCheckin 内仍按工作流原样先校验坐标落在学校签到范围内，落不进拒绝提交。
+     * 执行晚点名全流程：假期判断 → 窗口等待与校验 → 登录查状态 → 围栏校验与提交 → 最多 3 次只查不重发 → 写入历史。
+     * 注意：location 参数取自「位置设置」保存的配置坐标（GCJ-02），不取实时 GPS；提交前仍严格校验学校签到范围。
      */
     suspend fun runCheckin(
         account: AccountConfig,
@@ -242,6 +246,11 @@ class CheckinRepository(
             val outcome = CheckinOutcome.Failed(msg)
             saveHistory(account.id, outcome, null, msg)
             outcome
+        } catch (e: InteractiveAuthRequiredException) {
+            val msg = e.message ?: "需要完成短信验证，请在应用内点击验证。"
+            val outcome = CheckinOutcome.AuthRequired(msg, e.maskedPhone)
+            saveHistory(account.id, outcome, null, msg)
+            outcome
         } catch (e: AuthenticationError) {
             val msg = e.message ?: "token 已失效，请更新 token 或配置学号密码。"
             val outcome = CheckinOutcome.Failed(msg)
@@ -267,9 +276,30 @@ class CheckinRepository(
     }
 
     /**
-     * 对应 main.py query_with_login：
-     * - 优先复用当前进程内存中的会话 token（绝不落盘、绝不写日志），避免短时间内反复完整重登 SSO；
-     * - 失效时仅使用学号密码重登一次并刷新内存会话。
+     * 在应用内交互认证（原生短信弹窗或内嵌官方认证页）完成后，加密持久化新 token 与信任 Cookie 并刷新内存会话。
+     */
+    fun applyInteractiveAuthSuccess(
+        accountId: String,
+        token: String,
+        cookies: List<PersistedSsoCookie>,
+    ) {
+        val cleanToken = token.trim()
+        if (cleanToken.isNotEmpty()) {
+            secureStore.updateAccountToken(accountId, cleanToken)
+        }
+        if (cookies.isNotEmpty()) {
+            secureStore.saveSsoCookies(accountId, cookies)
+        }
+        val latestAccount = secureStore.loadAccount(accountId)
+        if (cleanToken.isNotEmpty()) {
+            inMemorySessions[accountId] = CachedSession(credentialFingerprint(latestAccount), cleanToken)
+        }
+    }
+
+    /**
+     * 登录查询编排：
+     * - 优先复用当前进程内存中的会话 token，避免短时间内反复重登 SSO；
+     * - 失效时携带本机加密保存的 sso.fzu.edu.cn 信任设备 Cookie 重登一次并刷新信任态。
      */
     private suspend fun queryWithLogin(account: AccountConfig): Pair<AttnClient, TodayStatus> {
         val hasCredentials = account.username.isNotBlank() && account.password.isNotBlank()
@@ -283,8 +313,16 @@ class CheckinRepository(
             if (!hasCredentials) {
                 throw AuthenticationError("缺少有效 token 或学号密码。")
             }
+            val savedCookies = secureStore.loadSsoCookies(account.id)
             val freshToken = withContext(Dispatchers.IO) {
-                SsoLogin.login(account.username, account.password)
+                SsoLogin.login(
+                    username = account.username,
+                    password = account.password,
+                    persistedCookies = savedCookies,
+                    onCookiesUpdated = { updated ->
+                        if (updated.isNotEmpty()) secureStore.saveSsoCookies(account.id, updated)
+                    },
+                )
             }
             inMemorySessions[account.id] = CachedSession(credKey, freshToken)
             val client = AttnClient(freshToken)
@@ -306,8 +344,16 @@ class CheckinRepository(
                 throw AuthenticationError("token 已失效，请更新 token 或配置学号密码。")
             }
             Log.d(TAG, "登录态失效，正在重新登录一次。")
+            val savedCookies = secureStore.loadSsoCookies(account.id)
             val freshToken = withContext(Dispatchers.IO) {
-                SsoLogin.login(account.username, account.password)
+                SsoLogin.login(
+                    username = account.username,
+                    password = account.password,
+                    persistedCookies = savedCookies,
+                    onCookiesUpdated = { updated ->
+                        if (updated.isNotEmpty()) secureStore.saveSsoCookies(account.id, updated)
+                    },
+                )
             }
             inMemorySessions[account.id] = CachedSession(credKey, freshToken)
             val freshClient = AttnClient(freshToken)
@@ -398,6 +444,7 @@ class CheckinRepository(
             is CheckinOutcome.Skipped,
             is CheckinOutcome.VacationSkipped -> CheckinRecord.STATE_SKIPPED
             CheckinOutcome.LocationOutOfRange,
+            is CheckinOutcome.AuthRequired,
             is CheckinOutcome.NeedManualCheck,
             is CheckinOutcome.Failed -> CheckinRecord.STATE_FAILED
         }

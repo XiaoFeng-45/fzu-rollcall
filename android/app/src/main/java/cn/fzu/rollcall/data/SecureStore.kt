@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import cn.fzu.rollcall.model.AccountConfig
+import cn.fzu.rollcall.model.PersistedSsoCookie
 import cn.fzu.rollcall.model.VacationRange
 import org.json.JSONArray
 import org.json.JSONObject
@@ -88,6 +89,7 @@ class SecureStore(context: Context) {
             .remove(accountKey(id, "token"))
             .remove(accountKey(id, "username"))
             .remove(accountKey(id, "password"))
+            .remove(accountKey(id, "sso_cookies"))
             .apply()
 
         normalPrefs.edit()
@@ -97,10 +99,94 @@ class SecureStore(context: Context) {
             .remove(accountKey(id, "actual_location"))
             .remove(accountKey(id, "enabled"))
             .remove(accountKey(id, "added"))
+            .remove(accountKey(id, "sso_trusted_at"))
             .apply()
 
         accountCache.remove(id)
     }
+
+    /** 仅更新指定账号的加密 Token 与内存缓存，不影响已配置的学号、密码与签到位置。 */
+    fun updateAccountToken(id: String, token: String) {
+        val trimmed = token.trim()
+        secretPrefs.edit()
+            .putString(accountKey(id, "token"), trimmed)
+            .apply()
+        val current = accountCache[id] ?: loadAccount(id)
+        accountCache[id] = current.copy(token = trimmed)
+    }
+
+    /** 加密保存学校 SSO 信任设备 Cookie（仅限 sso.fzu.edu.cn 域，绝不输出日志）。 */
+    fun saveSsoCookies(id: String, cookies: List<PersistedSsoCookie>) {
+        val now = System.currentTimeMillis()
+        val valid = cookies.filter {
+            it.name.isNotBlank() &&
+                it.value.isNotBlank() &&
+                it.domain.endsWith("fzu.edu.cn", ignoreCase = true) &&
+                it.expiresAt > now
+        }
+        val array = JSONArray()
+        for (c in valid) {
+            array.put(
+                JSONObject().apply {
+                    put("name", c.name)
+                    put("value", c.value)
+                    put("domain", c.domain)
+                    put("path", c.path)
+                    put("expiresAt", c.expiresAt)
+                    put("secure", c.secure)
+                    put("httpOnly", c.httpOnly)
+                },
+            )
+        }
+        secretPrefs.edit()
+            .putString(accountKey(id, "sso_cookies"), array.toString())
+            .apply()
+        normalPrefs.edit()
+            .putLong(accountKey(id, "sso_trusted_at"), if (valid.isNotEmpty()) now else 0L)
+            .apply()
+    }
+
+    /** 读取指定账号未过期的加密 SSO 信任 Cookie。 */
+    fun loadSsoCookies(id: String): List<PersistedSsoCookie> {
+        val raw = secretPrefs.getString(accountKey(id, "sso_cookies"), null) ?: return emptyList()
+        val now = System.currentTimeMillis()
+        return try {
+            val array = JSONArray(raw)
+            buildList {
+                for (i in 0 until array.length()) {
+                    val obj = array.optJSONObject(i) ?: continue
+                    val expiresAt = obj.optLong("expiresAt", Long.MAX_VALUE)
+                    if (expiresAt <= now) continue
+                    val name = obj.optNonNullString("name").orEmpty()
+                    val value = obj.optNonNullString("value").orEmpty()
+                    val domain = obj.optNonNullString("domain").orEmpty()
+                    if (name.isBlank() || value.isBlank() || domain.isBlank()) continue
+                    add(
+                        PersistedSsoCookie(
+                            name = name,
+                            value = value,
+                            domain = domain,
+                            path = obj.optNonNullString("path").orEmpty().ifBlank { "/" },
+                            expiresAt = expiresAt,
+                            secure = obj.optBoolean("secure", true),
+                            httpOnly = obj.optBoolean("httpOnly", false),
+                        ),
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun clearSsoCookies(id: String) {
+        secretPrefs.edit().remove(accountKey(id, "sso_cookies")).apply()
+        normalPrefs.edit().remove(accountKey(id, "sso_trusted_at")).apply()
+    }
+
+    /** 返回最近一次在 App 内完成交互认证的时间戳（毫秒），0 表示尚无记录。 */
+    fun getSsoTrustedAtMillis(id: String): Long =
+        normalPrefs.getLong(accountKey(id, "sso_trusted_at"), 0L)
 
     fun isAccountAdded(id: String): Boolean =
         normalPrefs.getBoolean(accountKey(id, "added"), id == AccountConfig.ID_PRIMARY)
