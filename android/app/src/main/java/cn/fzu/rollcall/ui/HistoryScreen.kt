@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -197,12 +198,12 @@ fun HistoryScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 8.dp,
+            start = 18.dp,
+            end = 18.dp,
+            top = 10.dp,
             bottom = bottomClearance,
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(
             items = records,
@@ -261,17 +262,26 @@ private fun HistoryRecordCard(
     val useStackedHeader = LocalDensity.current.fontScale >= 1.5f &&
         LocalConfiguration.current.screenWidthDp < 400
 
+    val cardShape = RoundedCornerShape(22.dp)
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
-        border = BorderStroke(1.dp, RollcallTheme.hairline),
+        border = BorderStroke(0.8.dp, RollcallTheme.hairline),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = RollcallTheme.cardShadowElevation,
+                shape = cardShape,
+                clip = false,
+                ambientColor = RollcallTheme.cardShadowAmbient,
+                spotColor = RollcallTheme.cardShadowSpot,
+            ),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (useStackedHeader) {

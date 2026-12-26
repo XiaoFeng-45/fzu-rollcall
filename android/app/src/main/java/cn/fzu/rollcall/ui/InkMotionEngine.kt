@@ -195,9 +195,9 @@ data class InkDockLayout(
     companion object {
         const val NARROW_BREAKPOINT_DP: Float = 345f
         private const val EDGE_INSET_DP: Float = 5.5f
-        private const val BASE_ICON_SIZE_DP: Float = 19f
-        private const val BASE_ICON_OFFSET_Y_DP: Float = -6f
-        private const val BASE_LABEL_BASELINE_OFFSET_DP: Float = 13.5f
+        private const val BASE_ICON_SIZE_DP: Float = 21.5f
+        private const val BASE_ICON_OFFSET_Y_DP: Float = -7.2f
+        private const val BASE_LABEL_BASELINE_OFFSET_DP: Float = 15.8f
 
         fun compute(
             screenWidthDp: Float,
@@ -221,7 +221,7 @@ data class InkDockLayout(
                     ),
                     iconSizeDp = BASE_ICON_SIZE_DP,
                     iconCenterYDp = 0f,
-                    labelSizeSp = 9.5f,
+                    labelSizeSp = 10.5f,
                     labelBaselineOffsetDp = BASE_LABEL_BASELINE_OFFSET_DP,
                     labelCenterYDp = 0f,
                     useExactBaseline = true,
@@ -230,16 +230,16 @@ data class InkDockLayout(
 
             val safeFontScale = clamp(if (fontScale.isFinite()) fontScale else 1f, 0.85f, 3.0f)
             val isNarrow = screenWidthDp < NARROW_BREAKPOINT_DP
-            val labelSizeSp = if (isNarrow) 9.0f else 9.5f
+            val labelSizeSp = if (isNarrow) 9.5f else 10.5f
 
             val baseWidth = if (isNarrow) {
-                clamp(screenWidthDp * 0.76f, 224f, 248f).roundToInt().toFloat()
+                clamp(screenWidthDp * 0.80f, 244f, 276f).roundToInt().toFloat()
             } else {
-                clamp(screenWidthDp * 0.70f, 232f, 272f).roundToInt().toFloat()
+                clamp(screenWidthDp * 0.74f, 264f, 316f).roundToInt().toFloat()
             }
-            val baseHeight = if (isNarrow) 56f else 60f
+            val baseHeight = if (isNarrow) 62f else 68f
             val baseCy = baseHeight * 0.5f
-            val baseR = max(19.5f, baseCy - EDGE_INSET_DP)
+            val baseR = max(22f, baseCy - EDGE_INSET_DP)
 
             val estLabelW = if (measuredLabelWidthDp > 0f && measuredLabelWidthDp.isFinite()) {
                 measuredLabelWidthDp

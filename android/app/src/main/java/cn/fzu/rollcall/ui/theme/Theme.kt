@@ -161,6 +161,18 @@ object RollcallTheme {
     val hairline: Color
         @Composable
         get() = if (LocalRollcallDarkTheme.current) DarkOutlineVariant else InkHairlineLight
+
+    val cardShadowElevation
+        @Composable
+        get() = if (LocalRollcallDarkTheme.current) 0.dp else 5.dp
+
+    val cardShadowAmbient: Color
+        @Composable
+        get() = if (LocalRollcallDarkTheme.current) Color.Transparent else Color(0x14171719)
+
+    val cardShadowSpot: Color
+        @Composable
+        get() = if (LocalRollcallDarkTheme.current) Color.Transparent else Color(0x18171719)
 }
 
 /**

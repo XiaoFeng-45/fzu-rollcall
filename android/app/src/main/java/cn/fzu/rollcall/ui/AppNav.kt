@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -129,7 +130,7 @@ private val DockTabRoutes = listOf(
 internal fun rememberDockClearanceBottom(): Dp {
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val dockBottomMargin = if (navBarBottom > 18.dp) navBarBottom else 18.dp
-    return dockBottomMargin + 84.dp
+    return dockBottomMargin + 94.dp
 }
 
 @Composable
@@ -478,40 +479,43 @@ internal fun AccountSwitcherPill(
         accounts.firstOrNull { it.id == currentAccountId } ?: accounts.firstOrNull()
     }
     val currentLabel = currentAccount?.let { accountDisplayLabel(it) } ?: "主账号"
-    val badgeChar = currentAccount?.let { accountBadgeChar(it) } ?: "主"
+    val isEnabled = currentAccount?.enabled ?: true
     val canOpenMenu = accounts.size > 1 || onManageAccounts != null
+    val statusColors = RollcallTheme.statusColors
 
     Box(modifier = modifier) {
         Surface(
             shape = RoundedCornerShape(50),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, RollcallTheme.hairline),
+            border = BorderStroke(0.8.dp, RollcallTheme.hairline),
             shadowElevation = 0.dp,
             modifier = Modifier
+                .shadow(
+                    elevation = if (RollcallTheme.isDark) 0.dp else 3.dp,
+                    shape = RoundedCornerShape(50),
+                    clip = false,
+                    ambientColor = RollcallTheme.cardShadowAmbient,
+                    spotColor = RollcallTheme.cardShadowSpot,
+                )
                 .clip(RoundedCornerShape(50))
                 .clickable(enabled = canOpenMenu) { menuExpanded = true },
         ) {
             Row(
-                modifier = Modifier.padding(start = 6.dp, end = 10.dp, top = 5.dp, bottom = 5.dp),
+                modifier = Modifier.padding(start = 12.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
-                        .background(MaterialTheme.colorScheme.primary, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = badgeChar,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                        .size(7.dp)
+                        .background(
+                            if (isEnabled) statusColors.success else MaterialTheme.colorScheme.outline,
+                            CircleShape,
+                        ),
+                )
                 Text(
                     text = currentLabel,
-                    fontSize = 12.5.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,

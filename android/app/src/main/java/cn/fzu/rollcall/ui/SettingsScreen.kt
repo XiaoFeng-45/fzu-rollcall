@@ -92,6 +92,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
@@ -384,12 +385,12 @@ private fun SettingsHubScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 12.dp,
+            start = 18.dp,
+            end = 18.dp,
+            top = 14.dp,
             bottom = bottomClearance,
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item(key = "hub_header") {
             Row(
@@ -497,6 +498,7 @@ private fun SettingsMenuGroup(
     title: String,
     content: @Composable () -> Unit,
 ) {
+    val cardShape = RoundedCornerShape(22.dp)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             text = title,
@@ -506,13 +508,21 @@ private fun SettingsMenuGroup(
             modifier = Modifier.padding(start = 6.dp),
         )
         Card(
-            shape = RoundedCornerShape(20.dp),
+            shape = cardShape,
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             ),
-            border = BorderStroke(1.dp, RollcallTheme.hairline),
+            border = BorderStroke(0.8.dp, RollcallTheme.hairline),
             elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .shadow(
+                    elevation = RollcallTheme.cardShadowElevation,
+                    shape = cardShape,
+                    clip = false,
+                    ambientColor = RollcallTheme.cardShadowAmbient,
+                    spotColor = RollcallTheme.cardShadowSpot,
+                ),
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 content()

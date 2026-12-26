@@ -1,11 +1,15 @@
 package cn.fzu.rollcall.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,11 +28,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -38,7 +43,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,10 +55,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -166,12 +173,12 @@ fun HomeScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 12.dp,
+            start = 18.dp,
+            end = 18.dp,
+            top = 14.dp,
             bottom = bottomClearance,
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // 顶部品牌栏 + 账号切换胶囊
         item(key = "home_brand_header") {
@@ -703,25 +710,34 @@ private fun HeroRollcallCard(
         null -> null
     }
 
+    val heroShape = RoundedCornerShape(24.dp)
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = heroShape,
         shadowElevation = 0.dp,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
-            1.dp,
+            if (hasErrorOutcome) 1.dp else 0.8.dp,
             if (hasErrorOutcome) {
                 statusColors.failed.copy(alpha = 0.42f)
             } else {
                 RollcallTheme.hairline
             },
         ),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = RollcallTheme.cardShadowElevation,
+                shape = heroShape,
+                clip = false,
+                ambientColor = RollcallTheme.cardShadowAmbient,
+                spotColor = RollcallTheme.cardShadowSpot,
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // 顶行：状态胶囊 + 刷新按钮
             Row(
@@ -734,7 +750,7 @@ private fun HeroRollcallCard(
                     color = hero.pill.container,
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -745,7 +761,7 @@ private fun HeroRollcallCard(
                         )
                         Text(
                             text = hero.pillText,
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             lineHeight = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = hero.pill.onContainer,
@@ -755,10 +771,10 @@ private fun HeroRollcallCard(
 
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.background)
-                        .border(1.dp, RollcallTheme.hairline, CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .border(0.8.dp, RollcallTheme.hairline, CircleShape)
                         .clickable(enabled = !isRefreshingStatus && isAccountConfigured) {
                             onRefreshStatus()
                         },
@@ -766,7 +782,7 @@ private fun HeroRollcallCard(
                 ) {
                     if (isRefreshingStatus) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -777,30 +793,39 @@ private fun HeroRollcallCard(
                             tint = MaterialTheme.colorScheme.onSurface.copy(
                                 alpha = if (isAccountConfigured) 0.85f else 0.32f,
                             ),
-                            modifier = Modifier.size(17.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
             }
 
-            // 中央主视觉焦点
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // 中央主视觉焦点（居中对称排版，增强主卡视觉聚焦）
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Text(
                     text = hero.kicker,
-                    fontSize = 12.5.sp,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
                 Text(
                     text = hero.mainText,
-                    fontSize = if (hero.mainIsMono) 34.sp else 26.sp,
+                    fontSize = if (hero.mainIsMono) 40.sp else 27.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = if (hero.mainIsMono) FontFamily.Monospace else FontFamily.Default,
                     style = MaterialTheme.typography.headlineLarge.copy(
                         fontFeatureSettings = "tnum",
-                        lineHeight = if (hero.mainIsMono) 40.sp else 32.sp,
-                        letterSpacing = if (hero.mainIsMono) (-0.5).sp else (-0.3).sp,
+                        lineHeight = if (hero.mainIsMono) 46.sp else 34.sp,
+                        letterSpacing = if (hero.mainIsMono) 1.sp else (-0.4).sp,
                     ),
                     color = hero.mainAccentColor ?: MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -814,6 +839,7 @@ private fun HeroRollcallCard(
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
+                        textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -870,10 +896,10 @@ private fun HeroRollcallCard(
                     pressedElevation = 0.dp,
                     disabledElevation = 0.dp,
                 ),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 13.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp),
+                    .heightIn(min = 50.dp),
             ) {
                 if (isSigningNow) {
                     CircularProgressIndicator(
@@ -884,7 +910,7 @@ private fun HeroRollcallCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = if (isLocating) "定位中…" else "签到中…",
-                        fontSize = 14.5.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 } else {
@@ -908,12 +934,68 @@ private fun HeroRollcallCard(
                     }
                     Text(
                         text = label,
-                        fontSize = 14.5.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
         }
+    }
+}
+
+/** 极简定制墨黑圆角开关，替代偏厚重的默认控件以保持首页视觉轻盈。 */
+@Composable
+private fun InkToggleSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        },
+        animationSpec = tween(durationMillis = 180),
+        label = "inkSwitchTrack",
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 23.dp else 3.dp,
+        animationSpec = tween(durationMillis = 180),
+        label = "inkSwitchThumb",
+    )
+    val thumbColor = if (checked) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLowest
+    }
+
+    Box(
+        modifier = modifier
+            .size(width = 48.dp, height = 28.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Switch,
+                onClick = { onCheckedChange(!checked) },
+            ),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(22.dp)
+                .shadow(
+                    elevation = 2.dp,
+                    shape = CircleShape,
+                    clip = false,
+                    ambientColor = Color(0x22000000),
+                    spotColor = Color(0x28000000),
+                )
+                .background(thumbColor, CircleShape),
+        )
     }
 }
 
@@ -924,20 +1006,29 @@ private fun AutoSignToggleCard(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val statusColors = RollcallTheme.statusColors
+    val cardShape = RoundedCornerShape(22.dp)
 
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
-        border = BorderStroke(1.dp, RollcallTheme.hairline),
+        border = BorderStroke(0.8.dp, RollcallTheme.hairline),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = RollcallTheme.cardShadowElevation,
+                shape = cardShape,
+                clip = false,
+                ambientColor = RollcallTheme.cardShadowAmbient,
+                spotColor = RollcallTheme.cardShadowSpot,
+            ),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 18.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -950,10 +1041,10 @@ private fun AutoSignToggleCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(42.dp)
                         .background(
                             MaterialTheme.colorScheme.surfaceContainer,
-                            RoundedCornerShape(13.dp),
+                            RoundedCornerShape(14.dp),
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -965,7 +1056,7 @@ private fun AutoSignToggleCard(
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(21.dp),
                     )
                 }
 
@@ -975,12 +1066,12 @@ private fun AutoSignToggleCard(
                 ) {
                     Text(
                         text = "自动签到",
-                        fontSize = 15.sp,
+                        fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = RoundedCornerShape(50),
                         color = if (enabled) {
                             statusColors.successContainer
                         } else {
@@ -989,20 +1080,20 @@ private fun AutoSignToggleCard(
                     ) {
                         Text(
                             text = if (enabled) "已开启" else "已暂停",
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (enabled) {
                                 statusColors.onSuccessContainer
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                         )
                     }
                 }
             }
 
-            Switch(
+            InkToggleSwitch(
                 checked = enabled,
                 onCheckedChange = onCheckedChange,
             )
@@ -1021,21 +1112,30 @@ private fun LocationSummaryCard(
     val hasRefCoords = referenceLocation.longitude.isFinite() &&
         referenceLocation.latitude.isFinite() &&
         (referenceLocation.longitude != 0.0 || referenceLocation.latitude != 0.0)
+    val cardShape = RoundedCornerShape(22.dp)
 
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
-        border = BorderStroke(1.dp, RollcallTheme.hairline),
+        border = BorderStroke(0.8.dp, RollcallTheme.hairline),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = RollcallTheme.cardShadowElevation,
+                shape = cardShape,
+                clip = false,
+                ambientColor = RollcallTheme.cardShadowAmbient,
+                spotColor = RollcallTheme.cardShadowSpot,
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1044,32 +1144,22 @@ private fun LocationSummaryCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .background(
-                                MaterialTheme.colorScheme.surfaceContainer,
-                                RoundedCornerShape(9.dp),
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.LocationOn,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Outlined.LocationOn,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(19.dp),
+                    )
                     Text(
                         text = "签到位置",
-                        fontSize = 15.sp,
+                        fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = RoundedCornerShape(50),
                         color = if (hasRefCoords) {
                             statusColors.successContainer
                         } else {
@@ -1077,15 +1167,15 @@ private fun LocationSummaryCard(
                         },
                     ) {
                         Text(
-                            text = if (hasRefCoords) "已配置" else "待选点",
-                            fontSize = 11.sp,
+                            text = if (hasRefCoords) "✓ 已配置" else "待选点",
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (hasRefCoords) {
                                 statusColors.onSuccessContainer
                             } else {
                                 statusColors.onWaitingContainer
                             },
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                         )
                     }
                 }
@@ -1096,18 +1186,18 @@ private fun LocationSummaryCard(
                         .clickable { onOpenMapPick() }
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
                     Text(
                         text = "地图选点",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Icon(
                         imageVector = Icons.Rounded.ChevronRight,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(16.dp),
                     )
                 }
@@ -1115,7 +1205,8 @@ private fun LocationSummaryCard(
 
             Text(
                 text = refAddress,
-                fontSize = 15.sp,
+                fontSize = 15.5.sp,
+                lineHeight = 22.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,
@@ -1125,7 +1216,7 @@ private fun LocationSummaryCard(
     }
 }
 
-/** 首页今日签到记录摘要卡片：网格化展示最新执行时间、当前账号、自动状态与最近结果。 */
+/** 首页今日签到记录摘要卡片：网格化展示最新执行时间、当前账号、执行状态与学校状态。 */
 @Composable
 private fun TodayResultCard(
     account: AccountConfig,
@@ -1158,7 +1249,7 @@ private fun TodayResultCard(
             CheckinRecord.STATE_PROCESSING -> "处理中"
             CheckinRecord.STATE_FAILED -> "失败"
             CheckinRecord.STATE_SKIPPED, CheckinRecord.STATE_VACATION -> "已跳过"
-            else -> "—"
+            else -> "待执行"
         }
     }
 
@@ -1167,9 +1258,15 @@ private fun TodayResultCard(
         CheckinRecord.STATE_PROCESSING -> "处理中"
         CheckinRecord.STATE_FAILED -> "未通过"
         null -> if (todayStatus != null) {
-            if (todayStatus.skipReason.isNotEmpty()) todayStatus.skipReason else "未签到"
+            val skip = todayStatus.skipReason
+            when {
+                skip.contains("暂无") || skip.contains("未返回今日签到计划") -> "暂无计划"
+                skip.contains("无需") -> "无需签到"
+                skip.isNotEmpty() -> skip.take(6)
+                else -> "待签到"
+            }
         } else {
-            "—"
+            "等待触发"
         }
         else -> todayStatus.state
     }
@@ -1196,7 +1293,7 @@ private fun TodayResultCard(
             todayAccountRecord?.state == CheckinRecord.STATE_VACATION ->
             Triple(statusColors.skippedContainer, statusColors.onSkippedContainer, "已跳过")
         else ->
-            Triple(MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.onSurfaceVariant, "待执行")
+            Triple(MaterialTheme.colorScheme.surfaceContainer, MaterialTheme.colorScheme.onSurfaceVariant, "待执行")
     }
 
     val badgeColor = when {
@@ -1217,20 +1314,29 @@ private fun TodayResultCard(
         else -> MaterialTheme.colorScheme.onSurface
     }
 
+    val cardShape = RoundedCornerShape(22.dp)
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
-        border = BorderStroke(1.dp, RollcallTheme.hairline),
+        border = BorderStroke(0.8.dp, RollcallTheme.hairline),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = RollcallTheme.cardShadowElevation,
+                shape = cardShape,
+                clip = false,
+                ambientColor = RollcallTheme.cardShadowAmbient,
+                spotColor = RollcallTheme.cardShadowSpot,
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1239,7 +1345,7 @@ private fun TodayResultCard(
             ) {
                 Text(
                     text = "今日记录",
-                    fontSize = 15.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -1249,18 +1355,18 @@ private fun TodayResultCard(
                 ) {
                     Text(
                         text = pillLabel,
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = pillFg,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     RecordGridCell(
                         label = "执行时间",
@@ -1276,7 +1382,7 @@ private fun TodayResultCard(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     RecordGridCell(
                         label = "执行状态",
@@ -1287,10 +1393,11 @@ private fun TodayResultCard(
                     RecordGridCell(
                         label = "学校状态",
                         value = schoolCheckText,
-                        valueColor = if (todayStatus?.state == CheckinRecord.STATE_SUCCESS) {
-                            statusColors.success
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                        valueColor = when (todayStatus?.state) {
+                            CheckinRecord.STATE_SUCCESS -> statusColors.success
+                            CheckinRecord.STATE_PROCESSING -> statusColors.waiting
+                            CheckinRecord.STATE_FAILED -> statusColors.failed
+                            else -> MaterialTheme.colorScheme.onSurface
                         },
                         modifier = Modifier.weight(1f),
                     )
@@ -1311,23 +1418,23 @@ private fun RecordGridCell(
     Column(
         modifier = modifier
             .background(
-                MaterialTheme.colorScheme.background,
-                RoundedCornerShape(14.dp),
+                MaterialTheme.colorScheme.surfaceContainer,
+                RoundedCornerShape(16.dp),
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Text(
             text = label,
-            fontSize = 11.5.sp,
+            fontSize = 12.sp,
             lineHeight = 16.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
             text = value,
-            fontSize = 13.5.sp,
-            lineHeight = 19.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontSize = 14.5.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Bold,
             fontFamily = if (isMonospace) FontFamily.Monospace else FontFamily.Default,
             color = valueColor,
             maxLines = 1,

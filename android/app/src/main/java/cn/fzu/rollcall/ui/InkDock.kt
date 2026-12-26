@@ -74,7 +74,7 @@ private val LightPillBorder = Color(0xFF171719).copy(alpha = 0.075f)
 private val LightInkFill = Color(0xFF171719)
 private val LightGlyphUnselected = Color(0xFF171719).copy(alpha = 0.72f)
 private val LightGlyphSelected = Color(0xFFFFFFFF)
-private val LightPillShadow = Color(0x24171719)
+private val LightPillShadow = Color(0x2A171719)
 
 private val DarkPillBg = Color(0xFF1E1E22)
 private val DarkPillBorder = Color(0xFFFFFFFF).copy(alpha = 0.10f)
@@ -119,7 +119,7 @@ fun InkDock(
     ) {
         val availWidthDp = if (constraints.hasBoundedWidth) maxWidth.value else 390f
         val isNarrow = availWidthDp < InkDockLayout.NARROW_BREAKPOINT_DP
-        val labelSizeSp = if (isNarrow) 9.0f else 9.5f
+        val labelSizeSp = if (isNarrow) 9.5f else 10.5f
 
         val labelStyle = remember(labelSizeSp) {
             TextStyle(
@@ -237,7 +237,7 @@ fun InkDock(
             modifier = Modifier
                 .size(width = layout.widthDp.dp, height = layout.heightDp.dp)
                 .shadow(
-                    elevation = 10.dp,
+                    elevation = 14.dp,
                     shape = CircleShape,
                     clip = false,
                     ambientColor = pillShadow,
