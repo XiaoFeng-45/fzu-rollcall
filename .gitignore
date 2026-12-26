@@ -1,0 +1,32 @@
+# Android / Gradle
+*.iml
+.gradle/
+local.properties
+.idea/
+build/
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+
+# Signing keys & local secrets
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+.env
+.env.*
+
+# macOS / iOS / Xcode (reserved for future desktop & iOS clients)
+.DS_Store
+xcuserdata/
+DerivedData/
+
+# Windows
+Thumbs.db
+Desktop.ini
+*.user
+*.suo

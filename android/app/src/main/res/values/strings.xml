@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">晚点名助手</string>
+    <string name="notification_channel_checkin_name">晚点名通知</string>
+    <string name="notification_channel_checkin_desc">晚点名签到结果提醒</string>
+</resources>
