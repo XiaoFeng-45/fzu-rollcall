@@ -154,6 +154,7 @@ class AttnClient(
         val data = httpClient.newCall(request).execute().use { response ->
             responseData(response, "init.action")
         }
+        if (data == null) return emptyMap()
         @Suppress("UNCHECKED_CAST")
         return data as? Map<String, Any?>
             ?: throw RuntimeException("今日状态返回格式不正确。")
@@ -446,15 +447,19 @@ private fun parseClockMinutes(value: Any?): Int {
  */
 fun queryTodayTask(client: AttnClient): TodayStatus {
     val data = client.init()
-    val userData = data["userData"] as? Map<*, *>
-        ?: throw RuntimeException("状态响应缺少 userData，无法确认签到状态。")
+    val rawUser = data["userData"]
+    if (rawUser != null && rawUser !is Map<*, *>) {
+        throw NeedManualCheckException("用户信息 userData 格式变化，无法安全判断是否需要提交。")
+    }
+    val userData = rawUser as? Map<*, *>
+
     val rawStatus = data["statusData"]
     if (rawStatus != null && rawStatus !is Map<*, *>) {
         throw NeedManualCheckException("签到状态 statusData 格式变化，无法安全判断是否需要提交。")
     }
     val statusMap = rawStatus as? Map<*, *>
     val rawStateValue = statusMap?.get("status")
-    val state: String? = when (rawStateValue) {
+    var state: String? = when (rawStateValue) {
         null -> null
         is String -> rawStateValue.takeIf { it.isNotEmpty() }
         else -> throw NeedManualCheckException("学校返回了未知签到状态，请在 App 核实，未自动提交。")
@@ -463,11 +468,20 @@ fun queryTodayTask(client: AttnClient): TodayStatus {
         throw NeedManualCheckException("学校返回了未知签到状态，请在 App 核实，未自动提交。")
     }
 
-    val way = userData["FWay"]?.toString()
-    val hasPlanId = isTruthyPlanField(userData["FPlanID"])
+    // 兼容学校在不同版本里通过 userData.FState 返回 "SUCCESS" / "已签到"
+    val fState = userData?.get("FState")?.toString()?.trim().orEmpty()
+    if (state == null && (fState == "SUCCESS" || fState == "已签到")) {
+        state = "SUCCESS"
+    }
+
+    val schoolData = data["schoolData"] as? List<*>
+    val way = userData?.get("FWay")?.toString()
+    val hasPlanId = userData != null && isTruthyPlanField(userData["FPlanID"])
     val skipReason = when {
-        way == "3" -> "学校标记无需签到。"
-        !hasPlanId -> "学校未返回今日签到计划，本次跳过。"
+        state in setOf("SUCCESS", "PROCESSING") -> ""
+        userData == null -> "今日暂无晚点名计划"
+        way == "3" -> "今晚无需签到"
+        !hasPlanId || schoolData.isNullOrEmpty() -> "今日暂无晚点名计划"
         else -> ""
     }
     val needCheckin = skipReason.isEmpty() && state !in setOf("SUCCESS", "PROCESSING")

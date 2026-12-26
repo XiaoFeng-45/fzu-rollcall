@@ -618,14 +618,16 @@ private fun HeroRollcallCard(
             )
         }
         hasSkipReason -> {
-            val skipTitle = if (todayStatus!!.skipReason.contains("无需签到")) {
-                "今晚无需签到"
-            } else {
-                todayStatus.skipReason
+            val rawSkip = todayStatus!!.skipReason
+            val skipTitle = when {
+                rawSkip.contains("无需签到") -> "今晚无需签到"
+                rawSkip.contains("暂无") || rawSkip.contains("未返回今日签到计划") -> "今日暂无晚点名计划"
+                else -> rawSkip
             }
+            val pillLabel = if (skipTitle.contains("暂无")) "暂无计划" else "无需签到"
             HeroSpec(
                 pill = skippedPill,
-                pillText = "无需签到",
+                pillText = pillLabel,
                 kicker = "今日状态",
                 mainText = skipTitle,
                 mainIsMono = false,
