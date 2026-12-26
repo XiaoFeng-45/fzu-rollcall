@@ -324,7 +324,10 @@ class CheckinRepository(
                     },
                 )
             }
-            inMemorySessions[account.id] = CachedSession(credKey, freshToken)
+            // 加密回写新换到的免登 token，后续冷启动与次日运行可直接跳过 SSO 登录（耗时压至约 300ms 级）
+            secureStore.updateAccountToken(account.id, freshToken)
+            val updatedAccount = secureStore.loadAccount(account.id)
+            inMemorySessions[account.id] = CachedSession(credentialFingerprint(updatedAccount), freshToken)
             val client = AttnClient(freshToken)
             val status = withContext(Dispatchers.IO) {
                 queryTodayTask(client)
@@ -355,7 +358,9 @@ class CheckinRepository(
                     },
                 )
             }
-            inMemorySessions[account.id] = CachedSession(credKey, freshToken)
+            secureStore.updateAccountToken(account.id, freshToken)
+            val updatedAccount = secureStore.loadAccount(account.id)
+            inMemorySessions[account.id] = CachedSession(credentialFingerprint(updatedAccount), freshToken)
             val freshClient = AttnClient(freshToken)
             val status = withContext(Dispatchers.IO) {
                 queryTodayTask(freshClient)

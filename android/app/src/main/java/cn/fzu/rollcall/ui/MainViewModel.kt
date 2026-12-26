@@ -363,6 +363,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     startSmsCooldownTicker(result.cooldownSeconds)
                 }
 
+                is SmsSendResult.RateLimited -> {
+                    _smsAuthState.value = latest.copy(
+                        isSendingSms = false,
+                        cooldownSeconds = result.remainingSeconds,
+                        errorMessage = result.message,
+                    )
+                    if (result.remainingSeconds > 0) {
+                        startSmsCooldownTicker(result.remainingSeconds)
+                    }
+                }
+
                 is SmsSendResult.Error -> {
                     _smsAuthState.value = latest.copy(
                         isSendingSms = false,

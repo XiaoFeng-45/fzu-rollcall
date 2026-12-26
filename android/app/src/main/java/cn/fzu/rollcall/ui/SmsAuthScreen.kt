@@ -70,7 +70,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -586,7 +585,6 @@ private fun EmbeddedSsoWebViewOverlay(
     onToggleDesktopMode: () -> Unit,
     onAuthCaptured: (token: String, rawSsoCookies: String?) -> Unit,
 ) {
-    val context = LocalContext.current
     val latestOnCaptured = rememberUpdatedState(onAuthCaptured)
     val captured = remember(state.accountId) { AtomicBoolean(false) }
     var loadProgress by remember { mutableIntStateOf(0) }

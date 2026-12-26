@@ -13,6 +13,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /**
@@ -60,6 +63,7 @@ sealed class SmsPrepareResult {
 /** 原生发送短信验证码的结果。 */
 sealed class SmsSendResult {
     data class Sent(val cooldownSeconds: Int, val displayPhone: String) : SmsSendResult()
+    data class RateLimited(val remainingSeconds: Int, val message: String) : SmsSendResult()
     data class RequiresWebView(val reason: String) : SmsSendResult()
     data class Error(val message: String) : SmsSendResult()
 }
@@ -97,6 +101,53 @@ object SsoLogin {
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val ALLOWED_TOKEN_HOSTS = setOf(SSO_HOST, "yzsxg.fzu.edu.cn")
+
+    private const val CSRF_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    private val secureRandom = SecureRandom()
+
+    /**
+     * 为学校 `/api/protected/` 系列接口附加双提交鉴权头（Csrf-Key / Csrf-Value）：
+     * key = 32 位随机字母数字，b64 = Base64(key)，value = md5(b64前半 + b64 + b64后半)。
+     */
+    private fun attachCsrfHeaders(builder: Request.Builder): Request.Builder {
+        val keyChars = CharArray(32) { CSRF_ALPHABET[secureRandom.nextInt(CSRF_ALPHABET.length)] }
+        val key = String(keyChars)
+        val b64 = Base64.getEncoder().encodeToString(key.toByteArray(Charsets.UTF_8))
+        val half = b64.length / 2
+        val combined = b64.substring(0, half) + b64 + b64.substring(half)
+        val md5Bytes = MessageDigest.getInstance("MD5").digest(combined.toByteArray(Charsets.UTF_8))
+        val md5Hex = buildString(md5Bytes.size * 2) {
+            for (b in md5Bytes) {
+                append(String.format("%02x", b.toInt() and 0xFF))
+            }
+        }
+        return builder
+            .header("Csrf-Key", key)
+            .header("Csrf-Value", md5Hex)
+    }
+
+    /** 解析 JSON 信封内的数字状态码（兼容整数与字符串写法）。 */
+    private fun jsonCodeEquals(json: JSONObject, want: Int): Boolean {
+        if (!json.has("code") || json.isNull("code")) return false
+        val raw = json.opt("code")?.toString()?.trim().orEmpty()
+        return raw == want.toString()
+    }
+
+    /** 解析学校保护接口返回的错误码（兼容 data.errorCode 与 message 纯数字两种形态）。 */
+    private fun extractEnvelopeErrorCode(json: JSONObject): Int {
+        val dataObj = json.optJSONObject("data")
+        val dataErr = dataObj?.optInt("errorCode", 0) ?: 0
+        if (dataErr != 0) return dataErr
+        return json.optString("message", "").trim().toIntOrNull() ?: 0
+    }
+
+    /** 从 412 + 8000068 限流响应的 errorMessage JSON 中提取剩余冷却秒数。 */
+    private fun extractRemainingCooldownSeconds(json: JSONObject): Int {
+        val errMsg = json.optJSONObject("data")?.optString("errorMessage", "").orEmpty().trim()
+        if (!errMsg.startsWith("{")) return 0
+        return runCatching { JSONObject(errMsg).optInt("remaining", 0) }.getOrDefault(0)
+    }
 
     /** 拼装带考勤服务回调参数的统一身份认证完整入口 URL。 */
     fun buildLoginUrl(): String {
@@ -349,12 +400,18 @@ object SsoLogin {
             return SmsPrepareResult.RequiresWebView("当前认证流程需在学校官方页面完成")
         }
         val croypto = parseFieldOrNull(workingHtml, "login-croypto").orEmpty()
-        var maskedPhone = parseFieldOrNull(workingHtml, "phone-number").orEmpty()
-        var realPhone = ""
+        val pagePhone = parseFieldOrNull(workingHtml, "phone-number").orEmpty().trim()
+        val resolvedUserId = parseFieldOrNull(workingHtml, "second-auth-user-id").orEmpty().trim()
+            .ifBlank { parseFieldOrNull(workingHtml, "user-id").orEmpty().trim() }
+            .ifBlank { username }
 
-        // 尝试按学号查询学校绑定的手机号（公开无令牌接口，用于展示脱敏号码与触发短信）
-        if (username.isNotBlank()) {
-            val lookup = lookupBoundPhone(client, username)
+        // 二次认证页上的 #phone-number 往往是未打码真实手机号（发码接口需要真实号码，UI 展示打码版）
+        var realPhone = if (pagePhone.isNotEmpty() && !pagePhone.contains("*")) pagePhone else ""
+        var maskedPhone = if (pagePhone.contains("*")) pagePhone else maskPhoneFallback(realPhone)
+
+        // 若页面未渲染真实号码，尝试按学号查询学校绑定的手机号
+        if (realPhone.isBlank() && resolvedUserId.isNotBlank()) {
+            val lookup = lookupBoundPhone(client, resolvedUserId)
             if (lookup != null) {
                 if (lookup.first.isNotBlank()) realPhone = lookup.first
                 if (lookup.second.isNotBlank()) maskedPhone = lookup.second
@@ -363,7 +420,7 @@ object SsoLogin {
 
         return SmsPrepareResult.ReadyForNativeSms(
             NativeSmsSession(
-                username = username,
+                username = resolvedUserId,
                 phoneNumber = realPhone,
                 maskedPhone = maskedPhone.ifBlank { maskPhoneFallback(realPhone) },
                 execution = execution,
@@ -376,7 +433,8 @@ object SsoLogin {
     }
 
     /**
-     * 方案二发送短信验证码：调用学校直发接口；一旦触发 412 滑块/图形风控或下发异常，立刻返回 RequiresWebView。
+     * 方案二发送短信验证码：携带 Csrf-Key / Csrf-Value 调用学校直发接口；
+     * 精准处理服务端返回的冷却时间与限流，遇到滑块/未预期挑战时自动返回 RequiresWebView。
      */
     fun sendNativeSmsCode(
         session: NativeSmsSession,
@@ -397,14 +455,15 @@ object SsoLogin {
             put("businessNo", "0008")
         }.toString()
 
-        val req = Request.Builder()
-            .url("$SSO_ORIGIN/api/protected/sms/publicNoToken/sendSmsCode")
-            .header("User-Agent", UA)
-            .header("Accept", "application/json, text/plain, */*")
-            .header("Origin", SSO_ORIGIN)
-            .header("Referer", session.refererUrl)
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val req = attachCsrfHeaders(
+            Request.Builder()
+                .url("$SSO_ORIGIN/api/protected/sms/publicNoToken/sendSmsCode")
+                .header("User-Agent", UA)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Origin", SSO_ORIGIN)
+                .header("Referer", session.refererUrl)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE)),
+        ).build()
 
         return try {
             client.newCall(req).execute().use { resp ->
@@ -414,17 +473,34 @@ object SsoLogin {
                 }
                 val json = runCatching { JSONObject(raw) }.getOrNull()
                     ?: return SmsSendResult.RequiresWebView("学校返回了需要网页处理的认证响应")
-                val code = json.optInt("code", -1)
                 val dataObj = json.optJSONObject("data")
-                val innerErrCode = dataObj?.optInt("errorCode", -1) ?: -1
+                val errCode = extractEnvelopeErrorCode(json)
 
                 when {
-                    code == 200 -> {
+                    jsonCodeEquals(json, 200) && (dataObj == null || dataObj.optBoolean("result", true)) -> {
+                        val interval = dataObj?.optInt("sendInterval", 120)
+                            ?.takeIf { it in 10..600 }
+                            ?: 120
                         val display = session.maskedPhone.ifBlank { maskPhoneFallback(targetPhone) }
-                        SmsSendResult.Sent(cooldownSeconds = 60, displayPhone = display)
+                        SmsSendResult.Sent(cooldownSeconds = interval, displayPhone = display)
                     }
-                    code == 412 || innerErrCode == 8000068 -> {
-                        SmsSendResult.RequiresWebView("学校要求图形或滑块安全验证，已切换至官方认证页")
+                    errCode == 8000068 -> {
+                        val remaining = extractRemainingCooldownSeconds(json).coerceIn(1, 300)
+                        val msg = if (remaining > 0) {
+                            "发送过于频繁，请 $remaining 秒后重试"
+                        } else {
+                            "验证码发送过于频繁，请稍后重试"
+                        }
+                        SmsSendResult.RateLimited(remainingSeconds = remaining, message = msg)
+                    }
+                    errCode == 1320010 -> {
+                        SmsSendResult.Error("该账号未绑定手机号，请改用官方认证页登录")
+                    }
+                    errCode == 1320012 -> {
+                        SmsSendResult.Error("学校短信服务暂时异常，请稍后重试")
+                    }
+                    errCode in setOf(13001016, 60008, 10000001) -> {
+                        SmsSendResult.RequiresWebView("当前号码发送频率受限，已切换至官方认证页")
                     }
                     else -> {
                         SmsSendResult.RequiresWebView("无法直接下发短信验证码，已切换至官方认证页")
@@ -437,7 +513,11 @@ object SsoLogin {
     }
 
     /**
-     * 方案二提交短信验证码并换取考勤免登 Token；验证码错误时提示重输，其余异常自动回退官方认证页。
+     * 方案二提交短信验证码并换取考勤免登 Token：
+     * 1. 先携 Csrf 头调用 checkTokenResult 校验验证码，精准反馈 1320009 错码；
+     * 2. 通过后先 GET /login 尝试直接 302 换票并刷新最新 flowkey；
+     * 3. 依次用手机号与学号提交 smsLogin 表单（附带 trustDevice）换取 Token；
+     * 4. 若仍未拿到票据，自动返回 RequiresWebView 无缝衔接官方认证页。
      */
     fun verifyNativeSmsCode(
         session: NativeSmsSession,
@@ -449,7 +529,7 @@ object SsoLogin {
         if (code.length < 4) {
             return SmsVerifyResult.WrongCode("请输入完整的短信验证码")
         }
-        val userField = phoneInput.trim().ifBlank { session.phoneNumber.ifBlank { session.username } }
+        val targetPhone = phoneInput.trim().ifBlank { session.phoneNumber }
 
         val client = AttnClient.sharedBaseHttpClient.newBuilder()
             .followRedirects(true)
@@ -458,49 +538,127 @@ object SsoLogin {
             .cookieJar(session.cookieJar)
             .build()
 
-        val formBuilder = FormBody.Builder()
-            .add("type", "smsLogin")
-            .add("_eventId", "submit")
-            .add("geolocation", "")
-            .add("execution", session.execution)
-            .add("username", userField)
-            .add("password", code)
-            .add("captcha_code", "")
-            .add("trustDevice", trustDevice.toString())
-        if (session.croypto.isNotEmpty()) {
-            formBuilder.add("croypto", session.croypto)
+        // 第 1 步：若已知真实手机号，先调 checkTokenResult 验码，第一时间给出错码提示
+        if (targetPhone.isNotBlank()) {
+            val checkPayload = JSONObject().apply {
+                put("phone", targetPhone)
+                put("token", code)
+                put("delete", false)
+            }.toString()
+            val checkReq = attachCsrfHeaders(
+                Request.Builder()
+                    .url("$SSO_ORIGIN/api/protected/sms/checkTokenResult")
+                    .header("User-Agent", UA)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Origin", SSO_ORIGIN)
+                    .header("Referer", session.refererUrl)
+                    .post(checkPayload.toRequestBody(JSON_MEDIA_TYPE)),
+            ).build()
+
+            try {
+                client.newCall(checkReq).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val json = runCatching { JSONObject(raw) }.getOrNull()
+                    if (json != null) {
+                        val errCode = extractEnvelopeErrorCode(json)
+                        if (errCode == 1320009) {
+                            return SmsVerifyResult.WrongCode("验证码不对或已过期，请重新输入")
+                        }
+                        if (errCode == 1320010) {
+                            return SmsVerifyResult.RequiresWebView("该账号未绑定手机号，请通过官方认证页登录")
+                        }
+                        if (!resp.isSuccessful || !jsonCodeEquals(json, 200)) {
+                            return SmsVerifyResult.RequiresWebView("校验未直接通过，已切换至官方认证页")
+                        }
+                    } else if (!resp.isSuccessful) {
+                        return SmsVerifyResult.RequiresWebView("校验响应异常，已切换至官方认证页")
+                    }
+                }
+            } catch (_: Exception) {
+                return SmsVerifyResult.RequiresWebView("验证码校验超时，已切换至官方认证页")
+            }
         }
 
-        val req = Request.Builder()
-            .url(SSO_BASE)
-            .header("User-Agent", UA)
-            .header("Accept", ACCEPT)
-            .header("Origin", SSO_ORIGIN)
-            .header("Referer", session.refererUrl)
-            .post(formBuilder.build())
-            .build()
-
-        return try {
-            val (redirects, html) = client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return SmsVerifyResult.RequiresWebView("认证响应异常，已切换至官方认证页")
+        // 第 2 步：刷新登录页，若 CAS 已将当前会话标为已认证则直接 302 拿到 Token，否则更新最新 flowkey
+        var activeFlowKey = session.execution
+        try {
+            val refreshReq = Request.Builder()
+                .url(buildLoginUrl())
+                .header("User-Agent", UA)
+                .header("Accept", ACCEPT)
+                .get()
+                .build()
+            client.newCall(refreshReq).execute().use { resp ->
+                for (u in collectRedirectChain(resp)) {
+                    val tok = extractToken(u)
+                    if (tok != null) {
+                        return SmsVerifyResult.Success(tok, exportSsoCookies(session.cookieJar))
+                    }
                 }
-                collectRedirectChain(resp) to resp.body?.string().orEmpty()
-            }
-            for (u in redirects) {
-                val tok = extractToken(u)
-                if (tok != null) {
-                    return SmsVerifyResult.Success(tok, exportSsoCookies(session.cookieJar))
+                val refreshedHtml = resp.body?.string().orEmpty()
+                val newKey = parseFieldOrNull(refreshedHtml, "login-page-flowkey").orEmpty()
+                if (newKey.isNotEmpty()) {
+                    activeFlowKey = newKey
                 }
             }
-            val errCode = parseFieldOrNull(html, "login-error-code").orEmpty()
-            if (errCode == "1320009") {
-                return SmsVerifyResult.WrongCode("验证码有误，请确认后重新输入")
-            }
-            SmsVerifyResult.RequiresWebView("请通过学校官方认证页完成本次验证")
         } catch (_: Exception) {
-            SmsVerifyResult.RequiresWebView("认证提交超时或受限，已切换至官方认证页")
+            // 刷新失败时继续使用原 flowkey 尝试提交表单
         }
+
+        // 第 3 步：依次用手机号与学号提交 smsLogin 表单换票
+        val candidateUsers = listOf(targetPhone, session.username)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val submitTarget = buildLoginUrl()
+
+        for (candidateUser in candidateUsers) {
+            val formBuilder = FormBody.Builder()
+                .add("type", "smsLogin")
+                .add("_eventId", "submit")
+                .add("geolocation", "")
+                .add("execution", activeFlowKey)
+                .add("username", candidateUser)
+                .add("password", code)
+                .add("captcha_code", "")
+                .add("trustDevice", trustDevice.toString())
+            if (session.croypto.isNotEmpty()) {
+                formBuilder.add("croypto", session.croypto)
+            }
+
+            val postReq = Request.Builder()
+                .url(submitTarget)
+                .header("User-Agent", UA)
+                .header("Accept", ACCEPT)
+                .header("Origin", SSO_ORIGIN)
+                .header("Referer", submitTarget)
+                .post(formBuilder.build())
+                .build()
+
+            try {
+                val (redirects, html) = client.newCall(postReq).execute().use { resp ->
+                    collectRedirectChain(resp) to resp.body?.string().orEmpty()
+                }
+                for (u in redirects) {
+                    val tok = extractToken(u)
+                    if (tok != null) {
+                        return SmsVerifyResult.Success(tok, exportSsoCookies(session.cookieJar))
+                    }
+                }
+                val errCode = parseFieldOrNull(html, "login-error-code").orEmpty()
+                if (errCode == "1320009") {
+                    return SmsVerifyResult.WrongCode("验证码不对或已过期，请重新输入")
+                }
+                val updatedKey = parseFieldOrNull(html, "login-page-flowkey").orEmpty()
+                if (updatedKey.isNotEmpty()) {
+                    activeFlowKey = updatedKey
+                }
+            } catch (_: Exception) {
+                // 尝试下一个候选用名或回退官方认证页
+            }
+        }
+
+        return SmsVerifyResult.RequiresWebView("请通过学校官方认证页完成本次验证")
     }
 
     /**
