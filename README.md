@@ -4,7 +4,7 @@
 
 ![Platform](https://img.shields.io/badge/Android-8.0%2B-171719?style=flat-square)
 ![Stack](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-171719?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v1.1.2-12704A?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v1.1.3-12704A?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-555555?style=flat-square)
 
 > 版本迭代记录见 [更新日志（CHANGELOG.md）](./CHANGELOG.md)
@@ -23,7 +23,7 @@
 
 | 平台 | 目录 | 状态 | 说明 |
 |---|---|---|---|
-| **Android** | [`android/`](./android) | ✅ 已发布（v1.1.2） | Kotlin + Jetpack Compose，支持离线校园地图、应用内短信认证与精确闹钟自动签到 |
+| **Android** | [`android/`](./android) | ✅ 已发布（v1.1.3） | Kotlin + Jetpack Compose，支持离线校园地图、应用内短信认证与精确闹钟自动签到 |
 | **macOS** | `macos/` | 🗓 计划中 | 菜单栏常驻与定时提醒 |
 | **Windows** | `windows/` | 🗓 计划中 | 系统托盘自动调度 |
 | **iOS** | `ios/` | 🗓 计划中 | 原生界面与快捷提醒 |

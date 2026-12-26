@@ -230,19 +230,18 @@ object SsoLogin {
             )
         }
         val loginType = parseFieldOrNull(loginHtml, "current-login-type").orEmpty()
-        val ssoSecond = parseFieldOrNull(loginHtml, "sso-second").orEmpty()
-        if (loginType == "smsLogin" || ssoSecond.isNotEmpty()) {
+        if (loginType == "smsLogin" || isSecondAuthPage(loginHtml)) {
             throw InteractiveAuthRequiredException(
                 message = "学校要求短信认证，请在应用内完成验证。",
                 reason = InteractiveAuthRequiredException.Reason.SMS_OR_MFA,
-                maskedPhone = parseFieldOrNull(loginHtml, "phone-number").orEmpty(),
+                maskedPhone = maskPhoneFallback(parseFieldOrNull(loginHtml, "phone-number").orEmpty()),
             )
         }
 
         val croypto = requireField(loginHtml, "login-croypto")
         val execution = requireField(loginHtml, "login-page-flowkey")
 
-        // 2. AES-128-ECB 加密密码并提交表单
+        // 2. AES-128-ECB 加密密码并提交表单（必须携带完整 ?service=... 回调参数）
         Log.d(TAG, "解析登录页完成，提交认证表单")
         val encryptedPassword = AesCrypto.encryptEcb(croypto, password)
         val captchaPayload = AesCrypto.encryptEcb(croypto, "{}")
@@ -260,7 +259,7 @@ object SsoLogin {
             .build()
 
         val postRequest = Request.Builder()
-            .url(SSO_BASE)
+            .url(loginPageUrl)
             .header("User-Agent", UA)
             .header("Accept", ACCEPT)
             .header("Origin", SSO_ORIGIN)
@@ -268,10 +267,11 @@ object SsoLogin {
             .post(formBody)
             .build()
 
+        // 学校触发短信二次认证或拒登时，常返回 HTTP 401 但正文含完整 #sso-second / 错误码页面，
+        // 必须先读取重定向链与 HTML 正文，再结合状态码做判断，不能遇 401 直接中断。
+        var postHttpCode = 0
         val (redirectUrls, finalUrl, postHtml) = postClient.newCall(postRequest).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw RuntimeException("学校 SSO 登录请求返回 HTTP ${resp.code}。")
-            }
+            postHttpCode = resp.code
             val urls = collectRedirectChain(resp)
             val bodyText = resp.body?.string().orEmpty()
             Triple(urls, resp.request.url, bodyText)
@@ -296,8 +296,15 @@ object SsoLogin {
             Log.d(TAG, "学校登录错误代码：$errorCode")
         }
 
-        // 判断是否命中需要交互认证的风控/短信/滑块场景
+        // 优先判断是否命中需要交互认证的短信二次验证/滑块/风控场景（兼容 HTTP 200 与 HTTP 401）
         detectInteractiveChallenge(postHtml)?.let { throw it }
+
+        if (postHttpCode !in 200..399 &&
+            parseFieldOrNull(postHtml, "login-error-code").isNullOrEmpty() &&
+            parseFieldOrNull(postHtml, "login-error-msg").isNullOrEmpty()
+        ) {
+            throw RuntimeException("学校 SSO 登录请求返回 HTTP $postHttpCode。")
+        }
 
         throw RuntimeException("SSO 登录失败：" + loginFailureHint(postHtml))
     }
@@ -327,10 +334,9 @@ object SsoLogin {
             .get()
             .build()
 
+        var firstStatus = 0
         val (getRedirects, firstReferer, firstHtml) = client.newCall(getReq).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                return SmsPrepareResult.RequiresWebView("学校认证页响应异常（HTTP ${resp.code}）")
-            }
+            firstStatus = resp.code
             Triple(collectRedirectChain(resp), resp.request.url.toString(), resp.body?.string().orEmpty())
         }
 
@@ -341,13 +347,21 @@ object SsoLogin {
             }
         }
 
+        if (firstStatus !in 200..399 &&
+            !isSecondAuthPage(firstHtml) &&
+            parseFieldOrNull(firstHtml, "login-croypto").isNullOrEmpty()
+        ) {
+            return SmsPrepareResult.RequiresWebView("学校认证页响应异常（HTTP $firstStatus）")
+        }
+
         if (hasCaptchaChallenge(firstHtml)) {
             return SmsPrepareResult.RequiresWebView("学校要求图形或滑块安全验证")
         }
 
         var workingHtml = firstHtml
         var workingReferer = firstReferer
-        var isSecondAuth = parseFieldOrNull(firstHtml, "sso-second").orEmpty().isNotEmpty()
+        var isSecondAuth = isSecondAuthPage(firstHtml) ||
+            parseFieldOrNull(firstHtml, "current-login-type") == "smsLogin"
 
         // 若未进入二步验证页且配置了账密，先走一次账密提交，触发准确的二次短信认证或直接完成认证
         if (!isSecondAuth && username.isNotBlank() && password.isNotBlank()) {
@@ -366,17 +380,18 @@ object SsoLogin {
                     .add("captcha_payload", AesCrypto.encryptEcb(croypto, "{}"))
                     .build()
                 val postReq = Request.Builder()
-                    .url(SSO_BASE)
+                    .url(loginUrl)
                     .header("User-Agent", UA)
                     .header("Accept", ACCEPT)
                     .header("Origin", SSO_ORIGIN)
                     .header("Referer", firstReferer)
                     .post(formBody)
                     .build()
+                // 校外触发短信二次认证时学校会返回 HTTP 401（或 200）并附带完整 #sso-second HTML，
+                // 必须先读取重定向链与正文，绝不能遇 401 直接降级到网页。
+                var postStatus = 0
                 val (postRedirects, postUrl, postHtml) = client.newCall(postReq).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        return SmsPrepareResult.RequiresWebView("学校认证响应异常（HTTP ${resp.code}）")
-                    }
+                    postStatus = resp.code
                     Triple(collectRedirectChain(resp), resp.request.url.toString(), resp.body?.string().orEmpty())
                 }
                 for (u in postRedirects) {
@@ -388,10 +403,22 @@ object SsoLogin {
                 if (hasCaptchaChallenge(postHtml)) {
                     return SmsPrepareResult.RequiresWebView("学校要求图形或滑块安全验证")
                 }
+                val postSecondAuth = isSecondAuthPage(postHtml) ||
+                    parseFieldOrNull(postHtml, "current-login-type") == "smsLogin"
+                if (!postSecondAuth) {
+                    val errCode = parseFieldOrNull(postHtml, "login-error-code").orEmpty()
+                    if (errCode in setOf("1030027", "1030031", "1410041", "1410040")) {
+                        return SmsPrepareResult.RequiresWebView("学号或密码可能有误，请核实或在下方直接登录")
+                    }
+                    if (postStatus !in 200..399 &&
+                        parseFieldOrNull(postHtml, "login-page-flowkey").isNullOrEmpty()
+                    ) {
+                        return SmsPrepareResult.RequiresWebView("学校认证响应异常（HTTP $postStatus）")
+                    }
+                }
                 workingHtml = postHtml
                 workingReferer = postUrl
-                isSecondAuth = parseFieldOrNull(postHtml, "sso-second").orEmpty().isNotEmpty() ||
-                    parseFieldOrNull(postHtml, "current-login-type") == "smsLogin"
+                isSecondAuth = postSecondAuth
             }
         }
 
@@ -468,16 +495,20 @@ object SsoLogin {
         return try {
             client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
+                if (resp.code == 401) {
                     return SmsSendResult.RequiresWebView("学校要求安全验证，已切换至官方认证页")
                 }
+                // 先解析 JSON 信封（限流时学校可能直接返回 HTTP 412 + 8000068 冷却秒数）
                 val json = runCatching { JSONObject(raw) }.getOrNull()
-                    ?: return SmsSendResult.RequiresWebView("学校返回了需要网页处理的认证响应")
+                    ?: return SmsSendResult.RequiresWebView(
+                        if (!resp.isSuccessful) "学校要求安全验证，已切换至官方认证页"
+                        else "学校返回了需要网页处理的认证响应",
+                    )
                 val dataObj = json.optJSONObject("data")
                 val errCode = extractEnvelopeErrorCode(json)
 
                 when {
-                    jsonCodeEquals(json, 200) && (dataObj == null || dataObj.optBoolean("result", true)) -> {
+                    resp.isSuccessful && jsonCodeEquals(json, 200) && (dataObj == null || dataObj.optBoolean("result", true)) -> {
                         val interval = dataObj?.optInt("sendInterval", 120)
                             ?.takeIf { it in 10..600 }
                             ?: 120
@@ -689,12 +720,13 @@ object SsoLogin {
     private fun lookupBoundPhone(client: okhttp3.OkHttpClient, userId: String): Pair<String, String>? {
         return try {
             val encoded = URLEncoder.encode(userId.trim(), Charsets.UTF_8.name())
-            val req = Request.Builder()
-                .url("$SSO_ORIGIN/sso-extend/protected/api/aggregate/sms/publicNoToken/findTelByUserId/$encoded")
-                .header("User-Agent", UA)
-                .header("Accept", "application/json, text/plain, */*")
-                .get()
-                .build()
+            val req = attachCsrfHeaders(
+                Request.Builder()
+                    .url("$SSO_ORIGIN/sso-extend/protected/api/aggregate/sms/publicNoToken/findTelByUserId/$encoded")
+                    .header("User-Agent", UA)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .get(),
+            ).build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val json = JSONObject(resp.body?.string().orEmpty())
@@ -718,6 +750,13 @@ object SsoLogin {
         }
     }
 
+    /** 仅当服务端显式渲染 #sso-second=true 或 #second-auth-tip 非空时判定为二次短信认证页。 */
+    private fun isSecondAuthPage(html: String): Boolean {
+        val flag = parseFieldOrNull(html, "sso-second").orEmpty().trim()
+        val tip = parseFieldOrNull(html, "second-auth-tip").orEmpty().trim()
+        return flag.equals("true", ignoreCase = true) || tip.isNotEmpty()
+    }
+
     private fun hasCaptchaChallenge(html: String): Boolean {
         return !parseFieldOrNull(html, "captcha-url").isNullOrEmpty() ||
             !parseFieldOrNull(html, "netEaseCaptchaId").isNullOrEmpty()
@@ -731,9 +770,8 @@ object SsoLogin {
             )
         }
         val loginType = parseFieldOrNull(html, "current-login-type").orEmpty()
-        val ssoSecond = parseFieldOrNull(html, "sso-second").orEmpty()
-        val maskedPhone = parseFieldOrNull(html, "phone-number").orEmpty()
-        if (loginType == "smsLogin" || ssoSecond.isNotEmpty()) {
+        val maskedPhone = maskPhoneFallback(parseFieldOrNull(html, "phone-number").orEmpty())
+        if (loginType == "smsLogin" || isSecondAuthPage(html)) {
             return InteractiveAuthRequiredException(
                 message = "学校要求短信验证，请在应用内完成认证。",
                 reason = InteractiveAuthRequiredException.Reason.SMS_OR_MFA,
