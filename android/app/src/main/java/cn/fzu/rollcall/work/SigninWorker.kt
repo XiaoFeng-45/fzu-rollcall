@@ -72,7 +72,7 @@ class SigninWorker(
         val repo = CheckinRepository(applicationContext, secureStore)
         val multiAccount = configuredAccounts.size > 1
 
-        // 1. 先查假期（不取定位、不登录）
+        // 1. 先查假期（不取定位、不登录）；命中假期后直接将链式单闹钟前推至次日首槽
         val matchedVacation = repo.checkVacationToday()
         if (matchedVacation != null) {
             val vacationNotify = secureStore.getVacationNotify()
@@ -85,6 +85,7 @@ class SigninWorker(
                     }
                 }
             }
+            SigninScheduler.scheduleNext(applicationContext, skipRemainingToday = true)
             return Result.success()
         }
 
@@ -93,6 +94,7 @@ class SigninWorker(
             repo.getTodayConfirmedRecord(account.id) == null
         }
         if (pendingAccounts.isEmpty()) {
+            advanceChainIfAllAccountsDone(secureStore, repo)
             return Result.success()
         }
 
@@ -102,8 +104,7 @@ class SigninWorker(
             return Result.success()
         }
 
-        // 4. 逐账号执行签到编排并发送通知：提交用各账号在设置里配置的坐标
-        //    （与工作流 config.yaml 的 checkin.longitude/latitude 一致），不取实时 GPS；
+        // 4. 逐账号执行签到编排并发送通知：提交用各账号在设置里配置的坐标，不取实时 GPS；
         //    未配坐标的账号记一条失败并通知一次，不提交。
         for (account in pendingAccounts) {
             if (!hasConfiguredCoordinates(account)) {
@@ -119,7 +120,28 @@ class SigninWorker(
             postSystemNotification(account.id, notifyText, multiAccount, account.displayName, authTargetId)
         }
 
+        // 若所有已启用且已配置的账号今日均已确认签到，立即把链式单闹钟前推至次日，停止今晚后续唤醒
+        advanceChainIfAllAccountsDone(secureStore, repo)
+
         return Result.success()
+    }
+
+    /** 检查全部已启用且已配置账号今日是否均已完成，若全部完成则将唯一链式闹钟直接切至次日首槽。 */
+    private suspend fun advanceChainIfAllAccountsDone(
+        secureStore: SecureStore,
+        repo: CheckinRepository,
+    ) {
+        val allConfiguredEnabled = secureStore.getEnabledAccounts().filter { account ->
+            account.token.isNotBlank() ||
+                (account.username.isNotBlank() && account.password.isNotBlank())
+        }
+        if (allConfiguredEnabled.isEmpty()) return
+        val allDone = allConfiguredEnabled.all { account ->
+            repo.getTodayConfirmedRecord(account.id) != null
+        }
+        if (allDone) {
+            SigninScheduler.scheduleNext(applicationContext, skipRemainingToday = true)
+        }
     }
 
     /** 配置坐标是否已填：经纬度须为有限值，且不能是未填写的默认值 (0, 0)。 */

@@ -38,10 +38,22 @@ jobs:
           AMAP_API_KEY=${{ secrets.AMAP_API_KEY }}
           EOF
 
+      - name: Restore Release Keystore (if configured in Secrets)
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/rollcall-release.jks"
+          echo "ROLLCALL_KEYSTORE_FILE=$RUNNER_TEMP/rollcall-release.jks" >> "$GITHUB_ENV"
+
       - name: Make gradlew executable
         run: chmod +x gradlew
 
       - name: Build Release APK (R8 optimized)
+        env:
+          ROLLCALL_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ROLLCALL_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ROLLCALL_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace
 
       - name: Upload Release APK Artifact

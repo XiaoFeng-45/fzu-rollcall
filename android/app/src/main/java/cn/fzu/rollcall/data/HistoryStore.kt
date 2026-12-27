@@ -75,6 +75,9 @@ interface CheckinRecordDao {
     )
     suspend fun getByAccount(accountId: String): List<CheckinRecordEntity>
 
+    @Query("DELETE FROM checkin_records WHERE date < :cutoffDate")
+    suspend fun deleteOlderThan(cutoffDate: String): Int
+
     @Query("DELETE FROM checkin_records")
     suspend fun clearAll()
 }
@@ -113,7 +116,7 @@ abstract class RollcallDatabase : RoomDatabase() {
 }
 
 /**
- * 面向业务层的签到记录仓库封装。
+ * 面向业务层的签到记录仓库封装（仅保留最近 7 个北京自然日，超期记录自动清理）。
  */
 class HistoryStore(context: Context) {
 
@@ -121,26 +124,60 @@ class HistoryStore(context: Context) {
         RollcallDatabase.getInstance(context).checkinRecordDao()
 
     suspend fun insert(record: CheckinRecord): Long {
-        return dao.insert(CheckinRecordEntity.fromModel(record))
+        val id = dao.insert(CheckinRecordEntity.fromModel(record))
+        pruneExpiredRecords()
+        return id
+    }
+
+    /** 删除 7 天前（早于近 7 个北京自然日起始日）的历史记录。 */
+    suspend fun pruneExpiredRecords(): Int {
+        return dao.deleteOlderThan(recentRetentionCutoffDate())
     }
 
     fun observeAllByDateDesc(): Flow<List<CheckinRecord>> {
-        return dao.observeAllByDateDesc().map { list -> list.map { it.toModel() } }
+        return dao.observeAllByDateDesc().map { list ->
+            val cutoff = recentRetentionCutoffDate()
+            list.asSequence()
+                .filter { it.date >= cutoff }
+                .map { it.toModel() }
+                .toList()
+        }
     }
 
     suspend fun getAllByDateDesc(): List<CheckinRecord> {
-        return dao.getAllByDateDesc().map { it.toModel() }
+        val cutoff = recentRetentionCutoffDate()
+        return dao.getAllByDateDesc()
+            .filter { it.date >= cutoff }
+            .map { it.toModel() }
     }
 
     fun observeByAccount(accountId: String): Flow<List<CheckinRecord>> {
-        return dao.observeByAccount(accountId).map { list -> list.map { it.toModel() } }
+        return dao.observeByAccount(accountId).map { list ->
+            val cutoff = recentRetentionCutoffDate()
+            list.asSequence()
+                .filter { it.date >= cutoff }
+                .map { it.toModel() }
+                .toList()
+        }
     }
 
     suspend fun getByAccount(accountId: String): List<CheckinRecord> {
-        return dao.getByAccount(accountId).map { it.toModel() }
+        val cutoff = recentRetentionCutoffDate()
+        return dao.getByAccount(accountId)
+            .filter { it.date >= cutoff }
+            .map { it.toModel() }
     }
 
     suspend fun clearAll() {
         dao.clearAll()
+    }
+
+    companion object {
+        const val RETENTION_DAYS = 7L
+
+        /** 近 7 天保留窗口的起始北京日期（含今天共 7 天，例如今天 12-27 则保留 12-21 及以后）。 */
+        fun recentRetentionCutoffDate(): String {
+            return AppConfig.beijingToday().minusDays(RETENTION_DAYS - 1L).toString()
+        }
     }
 }

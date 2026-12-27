@@ -82,6 +82,10 @@ class CheckinRepository(
         historyStore.clearAll()
     }
 
+    suspend fun pruneExpiredHistory() {
+        historyStore.pruneExpiredRecords()
+    }
+
     suspend fun getTodayConfirmedRecord(accountId: String): CheckinRecord? {
         val today = AppConfig.beijingToday().toString()
         return historyStore.getByAccount(accountId).firstOrNull { record ->

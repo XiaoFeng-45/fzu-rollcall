@@ -216,14 +216,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _referenceLocation.value = current
 
             SigninWorker.ensureNotificationChannel(appContext)
+            repository.pruneExpiredHistory()
             if (_autoSignEnabled.value) {
+                val allDoneToday = areAllConfiguredEnabledAccountsDoneToday()
                 scheduleMutex.withLock {
-                    SigninScheduler.scheduleAll(appContext)
+                    SigninScheduler.scheduleNext(
+                        context = appContext,
+                        skipRemainingToday = allDoneToday,
+                    )
                 }
             }
             refreshSchedulerState()
         }
         startCountdownTicker()
+    }
+
+    private suspend fun areAllConfiguredEnabledAccountsDoneToday(): Boolean {
+        val enabled = secureStore.getEnabledAccounts().filter { acc ->
+            acc.token.isNotBlank() || (acc.username.isNotBlank() && acc.password.isNotBlank())
+        }
+        if (enabled.isEmpty()) return false
+        return enabled.all { acc -> repository.getTodayConfirmedRecord(acc.id) != null }
     }
 
     private fun startCountdownTicker() {
@@ -631,6 +644,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 if (outcome is CheckinOutcome.Success || outcome is CheckinOutcome.AlreadyDone) {
+                    if (_autoSignEnabled.value) {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            if (areAllConfiguredEnabledAccountsDoneToday()) {
+                                scheduleMutex.withLock {
+                                    SigninScheduler.scheduleNext(
+                                        context = appContext,
+                                        skipRemainingToday = true,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     try {
                         _todayStatus.value = repository.queryStatusOnly(account)
                     } catch (e: CancellationException) {

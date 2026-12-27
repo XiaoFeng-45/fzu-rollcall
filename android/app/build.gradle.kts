@@ -18,6 +18,25 @@ val escapedAmapApiKey = amapApiKey
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
+// 正式版签名配置：优先读取环境变量（CI/脚本注入），其次读取 local.properties；
+// 开源克隆未配置私有密钥库时自动回退 debug 签名，确保他人可直接编译。
+fun readSigningProp(envKey: String, localKey: String): String {
+    return (System.getenv(envKey) ?: localProperties.getProperty(localKey, "")).trim()
+}
+val releaseStorePath = readSigningProp("ROLLCALL_KEYSTORE_FILE", "RELEASE_STORE_FILE")
+val releaseStorePassword = readSigningProp("ROLLCALL_KEYSTORE_PASSWORD", "RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = readSigningProp("ROLLCALL_KEY_ALIAS", "RELEASE_KEY_ALIAS")
+val releaseKeyPassword = readSigningProp("ROLLCALL_KEY_PASSWORD", "RELEASE_KEY_PASSWORD")
+val releaseStoreFile = releaseStorePath.takeIf { it.isNotEmpty() }?.let { path ->
+    val direct = file(path)
+    if (direct.isAbsolute) direct else rootProject.file(path)
+}
+val hasReleaseSigning = releaseStoreFile != null &&
+    releaseStoreFile.isFile &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
+
 // 集中声明依赖版本，便于统一维护
 val coreKtxVersion = "1.13.1"
 val okhttpVersion = "4.12.0"
@@ -42,13 +61,27 @@ android {
         applicationId = "cn.fzu.rollcall"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.1.4"
+        versionCode = 7
+        versionName = "1.1.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         manifestPlaceholders["AMAP_API_KEY"] = amapApiKey
         buildConfigField("String", "AMAP_API_KEY", "\"$escapedAmapApiKey\"")
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
     }
 
     buildTypes {
@@ -59,8 +92,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            // 使用默认调试证书签名，便于直接安装与覆盖升级，同时享受 Release/R8 全速优化
-            signingConfig = signingConfigs.getByName("debug")
+            // 已配置正式签名密钥库时强制使用正式签名，确保后续版本长期可覆盖升级
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

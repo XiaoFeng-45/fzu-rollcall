@@ -12,21 +12,24 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import cn.fzu.rollcall.data.AppConfig
 import cn.fzu.rollcall.data.SecureStore
+import cn.fzu.rollcall.data.WindowSettings
 import cn.fzu.rollcall.data.computeSlots
 import cn.fzu.rollcall.data.loadWindowSettings
-import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.util.concurrent.TimeUnit
 
 /**
- * 全自动定时签到调度器。
+ * 全自动定时签到调度器（链式单闹钟架构）。
  *
  * 架构选型原因：
- * WorkManager 的 PeriodicWorkRequest 受 Android 系统限制最小周期为 15 分钟，
- * 无法支持每 1–10 分钟级别的高频检查窗口。
- * 因此默认采用 AlarmManager 精确闹钟（setExactAndAllowWhileIdle）+ BroadcastReceiver +
- * WorkManager 一次性加急任务（OneTimeWorkRequest.setExpedited）组合实现；
- * 仅当 Android 12+ 未授予 SCHEDULE_EXACT_ALARM 权限时自动降级为 WorkManager 15 分钟周期任务。
+ * 1. WorkManager 最小周期为 15 分钟，无法满足 1–10 分钟级的高频检查窗口；
+ * 2. 相比「一次性全量注册几十甚至上百个闹钟」，链式单闹钟全局任意时刻仅向系统持有
+ *    **1 个**精确闹钟（setExactAndAllowWhileIdle）：
+ *    - 闹钟触发瞬间由 SigninReceiver 同步顺延下一个时间点，杜绝任务异常导致断链；
+ *    - 当天所有已启用账号均确认签到成功或命中假期后，SigninWorker 立即将这唯一闹钟
+ *      前推至次日首个窗口时间点，今晚其余时段 0 唤醒、0 耗电；
+ *    - 开机、更新包、系统时间/时区变更及精确闹钟权限变化时自动重算链头；
+ * 3. Android 12+ 未授予 SCHEDULE_EXACT_ALARM 权限时自动降级为 WorkManager 15 分钟周期任务。
  */
 object SigninScheduler {
 
@@ -37,13 +40,17 @@ object SigninScheduler {
     const val EXTRA_ACCOUNT_ID = "accountId"
     const val ACCOUNT_ALL = "all"
 
-    private const val REQUEST_CODE_SLOT_BASE = 10_000
-    private const val REQUEST_CODE_DAILY_RESCHEDULE = 20_000
+    // 链式单闹钟固定请求码（全局唯一，FLAG_UPDATE_CURRENT 原地更新，无需维护多槽位表）
+    private const val REQUEST_CODE_NEXT_ALARM = 10_000
+    // 兼容清理旧版本（v1.0.0–v1.1.4）全量注册残留的请求码
+    private const val LEGACY_REQUEST_CODE_SLOT_BASE = 10_000
+    private const val LEGACY_REQUEST_CODE_DAILY_RESCHEDULE = 20_000
     private const val FALLBACK_PERIODIC_WORK_NAME = "rollcall_fallback_periodic"
 
     private const val SETTINGS_PREFS_NAME = "rollcall_settings_prefs"
-    private const val KEY_REGISTERED_SLOT_CODES = "scheduled_slot_request_codes"
+    private const val KEY_LEGACY_REGISTERED_SLOT_CODES = "scheduled_slot_request_codes"
     private const val KEY_DEGRADED_PERIODIC = "schedule_degraded_to_periodic"
+    private const val KEY_NEXT_ALARM_MILLIS = "chained_next_alarm_millis"
 
     /**
      * 读取全局自动签到总开关状态（默认开启）。
@@ -53,7 +60,7 @@ object SigninScheduler {
     }
 
     /**
-     * 更新总开关并立即取消或重建全部闹钟。
+     * 更新总开关并立即取消或重建链式单闹钟。
      */
     fun setAutoSignEnabled(context: Context, enabled: Boolean) {
         SecureStore(context).setAutoSign(enabled)
@@ -81,9 +88,23 @@ object SigninScheduler {
     }
 
     /**
-     * 从 WindowSettings 读取可配置窗口与重试间隔，登记当天剩余全部调度点及次日 00:05 重建闹钟。
+     * 兼容调用入口：以链式单闹钟方式登记下一次精确调度点。
      */
     fun scheduleAll(context: Context) {
+        scheduleNext(context, skipRemainingToday = false, fromAlarmFire = false)
+    }
+
+    /**
+     * 计算并登记唯一一个下一次精确闹钟（原地覆盖更新，绝不堆积多个闹钟）。
+     *
+     * @param skipRemainingToday 当今日所有已启用账号均已完成或命中假期时置 true，直接跳至次日首槽
+     * @param fromAlarmFire 由闹钟触发回调调用时置 true，附加 15 秒防抖避免系统提前数毫秒投递导致同槽重入
+     */
+    fun scheduleNext(
+        context: Context,
+        skipRemainingToday: Boolean = false,
+        fromAlarmFire: Boolean = false,
+    ) {
         val appContext = context.applicationContext
         if (!isAutoSignEnabled(appContext)) {
             cancelAll(appContext)
@@ -101,46 +122,38 @@ object SigninScheduler {
         setDegradedFlag(appContext, false)
 
         val window = loadWindowSettings(appContext)
-        val slots = computeSlots(window)
         val nowCn = AppConfig.beijingNow()
-        val todayCn = nowCn.toLocalDate()
-        val registeredCodes = mutableSetOf<Int>()
+        val nextTrigger = computeNextTriggerTime(
+            nowCn = nowCn,
+            window = window,
+            skipRemainingToday = skipRemainingToday,
+            guardSeconds = if (fromAlarmFire) 15L else 1L,
+        )
+
+        if (nextTrigger == null) {
+            cancelSingleAlarm(appContext, alarmManager)
+            saveNextAlarmMillis(appContext, 0L)
+            Log.w(TAG, "当前窗口配置无有效触发点，已清空链式闹钟")
+            return
+        }
 
         try {
-            for (slot in slots) {
-                val slotDateTime = ZonedDateTime.of(todayCn, slot, AppConfig.ZONE_BEIJING)
-                if (!slotDateTime.isAfter(nowCn)) continue
-
-                val reqCode = slotRequestCode(slot)
-                val pi = buildSlotPendingIntent(
-                    appContext,
-                    reqCode,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                ) ?: continue
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    slotDateTime.toInstant().toEpochMilli(),
-                    pi,
-                )
-                registeredCodes += reqCode
-            }
-
-            // 每天北京时间 00:05 重新登记当天全部调度点
-            val todayReset = ZonedDateTime.of(todayCn, LocalTime.of(0, 5), AppConfig.ZONE_BEIJING)
-            val nextReset = if (todayReset.isAfter(nowCn)) todayReset else todayReset.plusDays(1)
-            val resetPi = buildReschedulePendingIntent(
+            val triggerAtMillis = nextTrigger.toInstant().toEpochMilli()
+            val pi = buildNextAlarmPendingIntent(
                 appContext,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ) ?: return
+            alarmManager.setExactAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                triggerAtMillis,
+                pi,
             )
-            if (resetPi != null) {
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    nextReset.toInstant().toEpochMilli(),
-                    resetPi,
-                )
-            }
-            saveRegisteredSlotCodes(appContext, registeredCodes)
-            Log.d(TAG, "已登记 ${registeredCodes.size} 个今日精确调度闹钟与 00:05 重建闹钟")
+            saveNextAlarmMillis(appContext, triggerAtMillis)
+            Log.d(
+                TAG,
+                "已登记链式单闹钟：${nextTrigger.toLocalDate()} ${nextTrigger.toLocalTime()}" +
+                    if (skipRemainingToday) "（今日已完成，直跳次日）" else "",
+            )
         } catch (_: SecurityException) {
             Log.w(TAG, "精确闹钟权限受限，降级为 WorkManager 15 分钟周期任务")
             scheduleFallbackPeriodicWork(appContext, workManager)
@@ -148,53 +161,112 @@ object SigninScheduler {
     }
 
     /**
-     * 取消全部已登记的调度闹钟、每日重建闹钟以及降级周期任务。
+     * 计算下一次精确闹钟时间（北京时间）：
+     * - 未跳过今日剩余槽位时，取严格晚于 nowCn + guardSeconds 的首个今日槽位；
+     * - 今日槽位已全部过去或 skipRemainingToday=true 时，直接返回次日首个槽位。
+     */
+    internal fun computeNextTriggerTime(
+        nowCn: ZonedDateTime,
+        window: WindowSettings,
+        skipRemainingToday: Boolean = false,
+        guardSeconds: Long = 1L,
+    ): ZonedDateTime? {
+        val slots = computeSlots(window)
+        if (slots.isEmpty()) return null
+
+        val todayCn = nowCn.toLocalDate()
+        if (!skipRemainingToday) {
+            val threshold = nowCn.plusSeconds(guardSeconds.coerceAtLeast(0L))
+            for (slot in slots) {
+                val candidate = ZonedDateTime.of(todayCn, slot, AppConfig.ZONE_BEIJING)
+                if (candidate.isAfter(threshold)) {
+                    return candidate
+                }
+            }
+        }
+        return ZonedDateTime.of(todayCn.plusDays(1), slots.first(), AppConfig.ZONE_BEIJING)
+    }
+
+    /**
+     * 取消当前链式单闹钟、兼容清理旧版全量注册残留闹钟，以及降级周期任务。
      */
     fun cancelAll(context: Context) {
         val appContext = context.applicationContext
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        val savedCodes = loadRegisteredSlotCodes(appContext)
-        val currentCodes = computeSlots(loadWindowSettings(appContext)).map(::slotRequestCode)
-        val allCodes = (savedCodes + currentCodes).toSet()
 
         if (alarmManager != null) {
-            for (reqCode in allCodes) {
-                val existing = buildSlotPendingIntent(
-                    appContext,
-                    reqCode,
-                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-                )
-                if (existing != null) {
-                    alarmManager.cancel(existing)
-                    existing.cancel()
-                }
-            }
-            val existingReset = buildReschedulePendingIntent(
-                appContext,
-                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-            )
-            if (existingReset != null) {
-                alarmManager.cancel(existingReset)
-                existingReset.cancel()
-            }
+            cancelSingleAlarm(appContext, alarmManager)
+            cleanupLegacyBatchAlarms(appContext, alarmManager)
         }
 
-        saveRegisteredSlotCodes(appContext, emptySet())
+        clearLegacyRegisteredSlotCodes(appContext)
+        saveNextAlarmMillis(appContext, 0L)
         setDegradedFlag(appContext, false)
         WorkManager.getInstance(appContext).cancelUniqueWork(FALLBACK_PERIODIC_WORK_NAME)
         Log.d(TAG, "已取消全部自动签到调度任务")
     }
 
     /**
-     * 取消旧调度后按当前配置重建（总开关/账号开关/窗口设置变更、00:05 与开机广播时调用）。
+     * 取消旧调度后按当前配置重建唯一链式单闹钟（总开关/账号开关/窗口变更、开机、改时区时调用）。
      */
     fun reschedule(context: Context) {
         cancelAll(context)
-        scheduleAll(context)
+        scheduleNext(context, skipRemainingToday = false, fromAlarmFire = false)
+    }
+
+    private fun cancelSingleAlarm(context: Context, alarmManager: AlarmManager) {
+        val existing = buildNextAlarmPendingIntent(
+            context,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (existing != null) {
+            alarmManager.cancel(existing)
+            existing.cancel()
+        }
+    }
+
+    /** 清理从旧版覆盖升级后可能残留的批量槽位闹钟与 00:05 重建闹钟。 */
+    private fun cleanupLegacyBatchAlarms(context: Context, alarmManager: AlarmManager) {
+        val savedCodes = loadLegacyRegisteredSlotCodes(context)
+        val currentCodes = computeSlots(loadWindowSettings(context)).map { slot ->
+            LEGACY_REQUEST_CODE_SLOT_BASE + slot.hour * 60 + slot.minute
+        }
+        val legacyCodes = (savedCodes + currentCodes).toSet()
+        for (reqCode in legacyCodes) {
+            if (reqCode == REQUEST_CODE_NEXT_ALARM) continue
+            val intent = Intent(context, SigninReceiver::class.java).apply {
+                action = ACTION_RUN_SIGNIN
+                putExtra(EXTRA_ACCOUNT_ID, ACCOUNT_ALL)
+            }
+            val existing = PendingIntent.getBroadcast(
+                context,
+                reqCode,
+                intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (existing != null) {
+                alarmManager.cancel(existing)
+                existing.cancel()
+            }
+        }
+        val resetIntent = Intent(context, SigninReceiver::class.java).apply {
+            action = ACTION_DAILY_RESCHEDULE
+        }
+        val existingReset = PendingIntent.getBroadcast(
+            context,
+            LEGACY_REQUEST_CODE_DAILY_RESCHEDULE,
+            resetIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (existingReset != null) {
+            alarmManager.cancel(existingReset)
+            existingReset.cancel()
+        }
     }
 
     private fun scheduleFallbackPeriodicWork(context: Context, workManager: WorkManager) {
         setDegradedFlag(context, true)
+        saveNextAlarmMillis(context, 0L)
         val periodicRequest = PeriodicWorkRequestBuilder<SigninWorker>(15, TimeUnit.MINUTES)
             .setInputData(workDataOf(SigninWorker.KEY_ACCOUNT_ID to ACCOUNT_ALL))
             .build()
@@ -206,48 +278,39 @@ object SigninScheduler {
         Log.w(TAG, "未获精确闹钟权限，已降级为 WorkManager 15 分钟周期任务")
     }
 
-    private fun slotRequestCode(slot: LocalTime): Int {
-        return REQUEST_CODE_SLOT_BASE + slot.hour * 60 + slot.minute
-    }
-
-    private fun buildSlotPendingIntent(
+    private fun buildNextAlarmPendingIntent(
         context: Context,
-        requestCode: Int,
         flags: Int,
     ): PendingIntent? {
         val intent = Intent(context, SigninReceiver::class.java).apply {
             action = ACTION_RUN_SIGNIN
             putExtra(EXTRA_ACCOUNT_ID, ACCOUNT_ALL)
         }
-        return PendingIntent.getBroadcast(context, requestCode, intent, flags)
+        return PendingIntent.getBroadcast(context, REQUEST_CODE_NEXT_ALARM, intent, flags)
     }
 
-    private fun buildReschedulePendingIntent(
-        context: Context,
-        flags: Int,
-    ): PendingIntent? {
-        val intent = Intent(context, SigninReceiver::class.java).apply {
-            action = ACTION_DAILY_RESCHEDULE
-        }
-        return PendingIntent.getBroadcast(context, REQUEST_CODE_DAILY_RESCHEDULE, intent, flags)
-    }
-
-    private fun saveRegisteredSlotCodes(context: Context, codes: Set<Int>) {
-        val serialized = codes.joinToString(",")
-        context.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_REGISTERED_SLOT_CODES, serialized)
-            .apply()
-    }
-
-    private fun loadRegisteredSlotCodes(context: Context): Set<Int> {
+    private fun loadLegacyRegisteredSlotCodes(context: Context): Set<Int> {
         val raw = context.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_REGISTERED_SLOT_CODES, null)
+            .getString(KEY_LEGACY_REGISTERED_SLOT_CODES, null)
             .orEmpty()
         if (raw.isBlank()) return emptySet()
         return raw.split(',')
             .mapNotNull { it.trim().toIntOrNull() }
             .toSet()
+    }
+
+    private fun clearLegacyRegisteredSlotCodes(context: Context) {
+        context.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_LEGACY_REGISTERED_SLOT_CODES)
+            .apply()
+    }
+
+    private fun saveNextAlarmMillis(context: Context, millis: Long) {
+        context.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_NEXT_ALARM_MILLIS, millis)
+            .apply()
     }
 
     private fun setDegradedFlag(context: Context, degraded: Boolean) {
