@@ -97,10 +97,13 @@ fun HomeScreen(
     onOpenExactAlarmSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
 ) {
+    val homeMode by viewModel.homeMode.collectAsStateWithLifecycle()
     val currentAccountId by viewModel.currentAccountId.collectAsStateWithLifecycle()
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
-    val visibleAccounts by viewModel.visibleAccounts.collectAsStateWithLifecycle()
+    val rollcallPrimaryAccounts by viewModel.rollcallPrimaryAccounts.collectAsStateWithLifecycle()
     val enabledAccounts by viewModel.enabledAccounts.collectAsStateWithLifecycle()
+    val groupAName by viewModel.groupAName.collectAsStateWithLifecycle()
+    val groupBName by viewModel.groupBName.collectAsStateWithLifecycle()
     val referenceLocation by viewModel.referenceLocation.collectAsStateWithLifecycle()
     val todayStatus by viewModel.todayStatus.collectAsStateWithLifecycle()
     val statusError by viewModel.statusError.collectAsStateWithLifecycle()
@@ -129,6 +132,15 @@ fun HomeScreen(
                 }
             },
         )
+    }
+
+    if (homeMode == AppModuleMode.SEAT) {
+        SeatWorkbenchContent(
+            viewModel = viewModel,
+            onSwitchMode = { viewModel.setHomeMode(it) },
+            onOpenAccountsManage = { onNavigateToSettingsSubPage(SettingsSubPage.ACCOUNTS) },
+        )
+        return
     }
 
     val currentAccount = remember(accounts, currentAccountId) {
@@ -164,10 +176,10 @@ fun HomeScreen(
         lastSignedAccountId == null || lastSignedAccountId == currentAccountId
     }
 
-    val pillAccounts = remember(enabledAccounts, visibleAccounts) {
-        enabledAccounts.ifEmpty { visibleAccounts }
+    // 晚点名仅展示并切换 A/B 两组主账号，不包含成员账号
+    val pillAccounts = remember(enabledAccounts, rollcallPrimaryAccounts) {
+        enabledAccounts.ifEmpty { rollcallPrimaryAccounts }
     }
-    val isNarrow = LocalConfiguration.current.screenWidthDp < 360
     val bottomClearance = rememberDockClearanceBottom()
 
     LazyColumn(
@@ -180,7 +192,7 @@ fun HomeScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 顶部品牌栏 + 账号切换胶囊
+        // 顶部双模块切换胶囊 + 晚点名主账号切换胶囊
         item(key = "home_brand_header") {
             Row(
                 modifier = Modifier
@@ -189,19 +201,9 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "晚点名助手",
-                    style = if (isNarrow) {
-                        MaterialTheme.typography.titleLarge
-                    } else {
-                        MaterialTheme.typography.headlineSmall
-                    },
-                    color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 10.dp),
+                AppModeSwitcherPill(
+                    mode = AppModuleMode.ROLLCALL,
+                    onSelect = { viewModel.setHomeMode(it) },
                 )
 
                 AccountSwitcherPill(
@@ -209,6 +211,7 @@ fun HomeScreen(
                     currentAccountId = currentAccountId,
                     onSelectAccount = { viewModel.selectAccount(it) },
                     onManageAccounts = { onNavigateToSettingsSubPage(SettingsSubPage.ACCOUNTS) },
+                    labelProvider = { acc -> rollcallPrimaryLabel(acc, groupAName, groupBName) },
                 )
             }
         }
@@ -280,7 +283,7 @@ fun HomeScreen(
         // 今日记录 2×2 方格卡
         item(key = "today_result") {
             TodayResultCard(
-                account = currentAccount,
+                accountLabel = rollcallPrimaryLabel(currentAccount, groupAName, groupBName),
                 todayStatus = todayStatus,
                 lastOutcome = scopedLastOutcome,
                 lastOutcomeTimeMillis = scopedLastOutcomeTime,
@@ -552,9 +555,6 @@ private fun HeroRollcallCard(
     val countdownText by countdownTextFlow.collectAsStateWithLifecycle()
     val inWindow = remember(countdownText, windowSettings) { isInWindowProvider() }
     val statusColors = RollcallTheme.statusColors
-    val confirmedTimeText = remember(todayStatus, lastOutcomeTimeMillis, todayAccountRecord) {
-        extractConfirmedTimeText(todayStatus, lastOutcomeTimeMillis, todayAccountRecord)
-    }
 
     val isSchoolSigned = todayStatus?.state == CheckinRecord.STATE_SUCCESS ||
         todayStatus?.state == CheckinRecord.STATE_PROCESSING ||
@@ -613,15 +613,18 @@ private fun HeroRollcallCard(
             mainIsMono = false,
         )
         isSchoolSigned -> {
-            val isProcessing = todayStatus?.state == CheckinRecord.STATE_PROCESSING ||
+            val isProcessing = if (todayStatus?.state != null) {
+                todayStatus.state == CheckinRecord.STATE_PROCESSING
+            } else {
                 todayAccountRecord?.state == CheckinRecord.STATE_PROCESSING
+            }
             HeroSpec(
                 pill = if (isProcessing) waitingPill else successPill,
                 pillText = if (isProcessing) "处理中" else "已签到",
-                kicker = if (isProcessing) "等待学校确认" else "今日晚点名已完成",
+                kicker = "",
                 mainText = if (isProcessing) "签到处理中" else "今晚已签到",
                 mainIsMono = false,
-                subtitle = confirmedTimeText?.let { "确认于 $it" },
+                subtitle = null,
             )
         }
         hasSkipReason -> {
@@ -807,13 +810,15 @@ private fun HeroRollcallCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = hero.kicker,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
+                if (hero.kicker.isNotBlank()) {
+                    Text(
+                        text = hero.kicker,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 Text(
                     text = hero.mainText,
                     fontSize = if (hero.mainIsMono) 40.sp else 27.sp,
@@ -1219,14 +1224,14 @@ private fun LocationSummaryCard(
 /** 首页今日签到记录摘要卡片：网格化展示最新执行时间、当前账号、执行状态与学校状态。 */
 @Composable
 private fun TodayResultCard(
-    account: AccountConfig,
+    accountLabel: String,
     todayStatus: TodayStatus?,
     lastOutcome: CheckinOutcome?,
     lastOutcomeTimeMillis: Long?,
     todayAccountRecord: CheckinRecord?,
 ) {
     val statusColors = RollcallTheme.statusColors
-    val displayName = accountDisplayLabel(account)
+    val displayName = accountLabel
 
     val effectiveTimeMs = lastOutcomeTimeMillis ?: todayAccountRecord?.createdAt
     val timeText = effectiveTimeMs?.let {
@@ -1235,16 +1240,17 @@ private fun TodayResultCard(
             .format(TIME_HMS_FORMATTER)
     } ?: "—"
 
-    val outcomeStateLabel = when (lastOutcome) {
-        is CheckinOutcome.Success -> "签到成功"
-        CheckinOutcome.AlreadyDone -> "已签到"
-        is CheckinOutcome.Skipped -> "已跳过"
-        is CheckinOutcome.VacationSkipped -> "假期跳过"
-        CheckinOutcome.LocationOutOfRange -> "位置越界"
-        is CheckinOutcome.AuthRequired -> "需短信认证"
-        is CheckinOutcome.NeedManualCheck -> "需核实"
-        is CheckinOutcome.Failed -> "失败"
-        null -> when (todayAccountRecord?.state) {
+    val outcomeStateLabel = when {
+        todayStatus?.state == CheckinRecord.STATE_SUCCESS -> "签到成功"
+        lastOutcome is CheckinOutcome.Success -> "签到成功"
+        lastOutcome is CheckinOutcome.AlreadyDone -> "已签到"
+        lastOutcome is CheckinOutcome.Skipped -> "已跳过"
+        lastOutcome is CheckinOutcome.VacationSkipped -> "假期跳过"
+        lastOutcome is CheckinOutcome.LocationOutOfRange -> "位置越界"
+        lastOutcome is CheckinOutcome.AuthRequired -> "需短信认证"
+        lastOutcome is CheckinOutcome.NeedManualCheck -> "需核实"
+        lastOutcome is CheckinOutcome.Failed -> "失败"
+        else -> when (todayAccountRecord?.state) {
             CheckinRecord.STATE_SUCCESS -> "签到成功"
             CheckinRecord.STATE_PROCESSING -> "处理中"
             CheckinRecord.STATE_FAILED -> "失败"
@@ -1271,17 +1277,23 @@ private fun TodayResultCard(
         else -> todayStatus.state
     }
 
+    val liveSchoolState = todayStatus?.state
+    val isLiveSuccess = liveSchoolState == CheckinRecord.STATE_SUCCESS
+    val isLiveProcessing = liveSchoolState == CheckinRecord.STATE_PROCESSING
+
     val (pillBg, pillFg, pillLabel) = when {
+        isLiveSuccess ->
+            Triple(statusColors.successContainer, statusColors.onSuccessContainer, "已签到")
+        isLiveProcessing ->
+            Triple(statusColors.waitingContainer, statusColors.onWaitingContainer, "处理中")
         lastOutcome is CheckinOutcome.Success ||
             lastOutcome is CheckinOutcome.AlreadyDone ||
-            todayAccountRecord?.state == CheckinRecord.STATE_SUCCESS ||
-            todayStatus?.state == CheckinRecord.STATE_SUCCESS ->
+            todayAccountRecord?.state == CheckinRecord.STATE_SUCCESS ->
             Triple(statusColors.successContainer, statusColors.onSuccessContainer, "已签到")
         lastOutcome is CheckinOutcome.AuthRequired ->
             Triple(statusColors.waitingContainer, statusColors.onWaitingContainer, "待认证")
         lastOutcome is CheckinOutcome.NeedManualCheck ||
-            todayAccountRecord?.state == CheckinRecord.STATE_PROCESSING ||
-            todayStatus?.state == CheckinRecord.STATE_PROCESSING ->
+            todayAccountRecord?.state == CheckinRecord.STATE_PROCESSING ->
             Triple(statusColors.waitingContainer, statusColors.onWaitingContainer, "处理中")
         lastOutcome is CheckinOutcome.Failed ||
             lastOutcome is CheckinOutcome.LocationOutOfRange ||
@@ -1297,15 +1309,15 @@ private fun TodayResultCard(
     }
 
     val badgeColor = when {
+        isLiveSuccess -> statusColors.success
+        isLiveProcessing -> statusColors.waiting
         lastOutcome is CheckinOutcome.Success ||
             lastOutcome is CheckinOutcome.AlreadyDone ||
-            todayAccountRecord?.state == CheckinRecord.STATE_SUCCESS ||
-            todayStatus?.state == CheckinRecord.STATE_SUCCESS ->
+            todayAccountRecord?.state == CheckinRecord.STATE_SUCCESS ->
             statusColors.success
         lastOutcome is CheckinOutcome.AuthRequired ||
             lastOutcome is CheckinOutcome.NeedManualCheck ||
-            todayAccountRecord?.state == CheckinRecord.STATE_PROCESSING ||
-            todayStatus?.state == CheckinRecord.STATE_PROCESSING ->
+            todayAccountRecord?.state == CheckinRecord.STATE_PROCESSING ->
             statusColors.waiting
         lastOutcome is CheckinOutcome.Failed ||
             lastOutcome is CheckinOutcome.LocationOutOfRange ||
@@ -1440,37 +1452,5 @@ private fun RecordGridCell(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-private fun extractConfirmedTimeText(
-    todayStatus: TodayStatus?,
-    lastOutcomeTimeMillis: Long?,
-    todayAccountRecord: CheckinRecord?,
-): String? {
-    val statusMap = todayStatus?.initData?.get("statusData") as? Map<*, *>
-    val candidateKeys = listOf(
-        "FClockTime",
-        "clockTime",
-        "FCreateTime",
-        "createTime",
-        "FTime",
-        "time",
-        "signTime",
-    )
-    for (key in candidateKeys) {
-        val raw = statusMap?.get(key)?.toString()?.trim()
-        if (!raw.isNullOrEmpty() && raw != "null") {
-            return raw
-        }
-    }
-    val ts = lastOutcomeTimeMillis
-        ?: todayAccountRecord?.takeIf {
-            it.state == CheckinRecord.STATE_SUCCESS || it.state == CheckinRecord.STATE_PROCESSING
-        }?.createdAt
-    return ts?.let {
-        Instant.ofEpochMilli(it)
-            .atZone(AppConfig.ZONE_BEIJING)
-            .format(TIME_HMS_FORMATTER)
     }
 }

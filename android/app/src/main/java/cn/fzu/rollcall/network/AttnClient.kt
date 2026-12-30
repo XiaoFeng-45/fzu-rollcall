@@ -6,6 +6,7 @@ import cn.fzu.rollcall.model.AccountConfig
 import cn.fzu.rollcall.model.TodayStatus
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,6 +16,8 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -47,9 +50,19 @@ class AttnClient(
             RegexOption.IGNORE_CASE,
         )
 
+        /** 优先返回 IPv4 地址（避免校园网/代理环境下 sso.fzu.edu.cn 不可达 IPv6 导致握手超时或断开）。 */
+        private val ipv4FirstDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val all = Dns.SYSTEM.lookup(hostname)
+                val v4 = all.filterIsInstance<Inet4Address>()
+                return if (v4.isEmpty()) all else v4 + all.filter { it !is Inet4Address }
+            }
+        }
+
         /** 进程共享基础 OkHttpClient：复用连接池、Dispatcher 与 TLS 会话，子客户端通过 newBuilder 独立 CookieJar。 */
         internal val sharedBaseHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
+                .dns(ipv4FirstDns)
                 .connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)

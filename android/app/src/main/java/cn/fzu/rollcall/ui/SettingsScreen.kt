@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -145,6 +146,10 @@ fun SettingsScreen(
     onOpenExactAlarmSettings: () -> Unit,
 ) {
     val visibleAccounts by viewModel.visibleAccounts.collectAsStateWithLifecycle()
+    val rollcallPrimaryAccounts by viewModel.rollcallPrimaryAccounts.collectAsStateWithLifecycle()
+    val groupAName by viewModel.groupAName.collectAsStateWithLifecycle()
+    val groupBName by viewModel.groupBName.collectAsStateWithLifecycle()
+    val seatUiState by viewModel.seatUiState.collectAsStateWithLifecycle()
     val currentAccountId by viewModel.currentAccountId.collectAsStateWithLifecycle()
     val referenceLocation by viewModel.referenceLocation.collectAsStateWithLifecycle()
     val windowSettings by viewModel.windowSettings.collectAsStateWithLifecycle()
@@ -158,7 +163,117 @@ fun SettingsScreen(
     val isLocating by viewModel.isLocating.collectAsStateWithLifecycle()
 
     val manualLocFocusRequester = remember { FocusRequester() }
-    val nextAddableAccountId = remember(visibleAccounts) { viewModel.nextAddableAccountId() }
+    var showSeatFavoritesSheet by remember { mutableStateOf(false) }
+    var renamingGroupId by remember { mutableStateOf<String?>(null) }
+    var addingToGroupId by remember { mutableStateOf<String?>(null) }
+    var editingAccountId by remember { mutableStateOf<String?>(null) }
+
+    if (showSeatFavoritesSheet) {
+        SeatFavoritesManageSheet(
+            favorites = seatUiState.favorites,
+            prioritySeats = seatUiState.prioritySeats,
+            onAddToPriority = { viewModel.addSeatToPriority(it) },
+            onMovePriority = { index, delta -> viewModel.movePrioritySeat(index, delta) },
+            onRemovePriority = { index -> viewModel.removePrioritySeat(index) },
+            onRemoveFavorite = { seat -> viewModel.toggleSeatFavorite(seat) },
+            onDismiss = { showSeatFavoritesSheet = false },
+        )
+    }
+
+    addingToGroupId?.let { targetGroup ->
+        val groupLabel = if (targetGroup == AccountConfig.GROUP_B) groupBName else groupAName
+        val nextId = viewModel.nextAddableAccountIdInGroup(targetGroup)
+        val defaultName = nextId?.let { AccountConfig.defaultDisplayName(it) } ?: "新成员"
+        AccountAddDialog(
+            groupName = groupLabel,
+            suggestedName = defaultName,
+            onDismiss = { addingToGroupId = null },
+            onConfirmAdd = { name, username, password ->
+                val (addedId, errs) = viewModel.addAccountToGroupWithConfig(
+                    groupId = targetGroup,
+                    displayName = name,
+                    username = username,
+                    password = password,
+                )
+                if (errs.isEmpty() && addedId != null) {
+                    addingToGroupId = null
+                    onShowMessage("已添加到$groupLabel")
+                }
+                errs
+            },
+        )
+    }
+
+    editingAccountId?.let { targetId ->
+        val editingAcc = visibleAccounts.firstOrNull { it.id == targetId }
+        if (editingAcc == null) {
+            editingAccountId = null
+        } else {
+            AccountEditDialog(
+                account = editingAcc,
+                canRemove = !editingAcc.isGroupPrimary,
+                isTrustedSession = viewModel.isAccountTrusted(editingAcc.id),
+                onDismiss = { editingAccountId = null },
+                onSaveAccount = { updated ->
+                    val errs = viewModel.saveAccount(updated)
+                    if (errs.isEmpty()) {
+                        editingAccountId = null
+                        onShowMessage("已保存账号")
+                    }
+                    errs
+                },
+                onStartSmsAuth = { candidate ->
+                    if (candidate.username.isNotBlank() && candidate.password.isNotBlank()) {
+                        viewModel.saveAccount(candidate)
+                    }
+                    editingAccountId = null
+                    viewModel.startInteractiveAuth(editingAcc.id)
+                },
+                onRemoveAccount = {
+                    val removed = viewModel.removeAccount(editingAcc.id)
+                    editingAccountId = null
+                    onShowMessage(if (removed) "已移除账号" else "分组主账号不可移除")
+                },
+            )
+        }
+    }
+
+    renamingGroupId?.let { targetGroup ->
+        val currentName = if (targetGroup == AccountConfig.GROUP_B) groupBName else groupAName
+        var draftGroupName by remember(targetGroup, currentName) { mutableStateOf(currentName) }
+        AlertDialog(
+            onDismissRequest = { renamingGroupId = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            title = { Text("修改分组名称") },
+            text = {
+                OutlinedTextField(
+                    value = draftGroupName,
+                    onValueChange = { if (it.length <= 12) draftGroupName = it },
+                    label = { Text("分组名称") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.renameGroup(targetGroup, draftGroupName)
+                        renamingGroupId = null
+                        onShowMessage("已更新分组名称")
+                    },
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingGroupId = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 
     BackHandler(enabled = activeSubPage != null) {
         onSelectSubPage(null)
@@ -183,7 +298,12 @@ fun SettingsScreen(
     ) { subPage ->
         if (subPage == null) {
             SettingsHubScreen(
-                visibleAccounts = visibleAccounts,
+                rollcallPrimaryAccounts = rollcallPrimaryAccounts,
+                totalAccountCount = visibleAccounts.size,
+                groupAName = groupAName,
+                groupBName = groupBName,
+                seatFavoritesCount = seatUiState.favorites.size,
+                seatPriorityCount = seatUiState.prioritySeats.size,
                 currentAccountId = currentAccountId,
                 referenceLocation = referenceLocation,
                 windowSettings = windowSettings,
@@ -194,11 +314,14 @@ fun SettingsScreen(
                 hasNotificationPermission = permissionState.hasPostNotifications,
                 onSelectAccount = { viewModel.selectAccount(it) },
                 onOpenSubPage = onSelectSubPage,
+                onOpenSeatFavorites = { showSeatFavoritesSheet = true },
             )
         } else {
             SettingsSubPageContainer(
                 subPage = subPage,
-                visibleAccounts = visibleAccounts,
+                rollcallPrimaryAccounts = rollcallPrimaryAccounts,
+                groupAName = groupAName,
+                groupBName = groupBName,
                 currentAccountId = currentAccountId,
                 onBack = { onSelectSubPage(null) },
                 onSelectAccount = { viewModel.selectAccount(it) },
@@ -270,59 +393,91 @@ fun SettingsScreen(
                     }
 
                     SettingsSubPage.ACCOUNTS -> {
-                        visibleAccounts.forEach { account ->
-                            item(key = "account_card_${account.id}") {
-                                AccountConfigCard(
-                                    account = account,
-                                    canRemove = account.id != AccountConfig.ID_PRIMARY,
-                                    isTrustedSession = viewModel.isAccountTrusted(account.id),
-                                    onToggleEnabled = { enabled ->
-                                        viewModel.setAccountEnabled(account.id, enabled)
-                                    },
-                                    onSaveAccount = { updated -> viewModel.saveAccount(updated) },
-                                    onStartSmsAuth = {
-                                        viewModel.startInteractiveAuth(account.id)
-                                    },
-                                    onRemoveAccount = {
-                                        val removed = viewModel.removeAccount(account.id)
-                                        onShowMessage(
-                                            if (removed) "已移除账号" else "主账号不可移除",
-                                        )
-                                    },
-                                    onShowMessage = onShowMessage,
-                                )
-                            }
-                        }
-                        if (nextAddableAccountId != null) {
-                            item(key = "add_account_button") {
-                                OutlinedButton(
-                                    onClick = {
-                                        val added = viewModel.addAccount()
-                                        if (added != null) {
-                                            onShowMessage("已添加账号")
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(16.dp),
-                                    border = BorderStroke(1.dp, RollcallTheme.hairline),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        contentColor = MaterialTheme.colorScheme.onSurface,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Add,
-                                        contentDescription = null,
+                        listOf(
+                            AccountConfig.GROUP_A to groupAName,
+                            AccountConfig.GROUP_B to groupBName,
+                        ).forEach { (groupId, groupLabel) ->
+                            val groupAccounts = visibleAccounts.filter { it.groupId == groupId }
+                            val canAddMore = viewModel.nextAddableAccountIdInGroup(groupId) != null
+
+                            item(key = "group_section_$groupId") {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AccountGroupHeader(
+                                        groupName = groupLabel,
+                                        count = groupAccounts.size,
+                                        maxCount = AccountConfig.MAX_ACCOUNTS_PER_GROUP,
+                                        onRename = { renamingGroupId = groupId },
+                                    )
+
+                                    val groupCardShape = RoundedCornerShape(22.dp)
+                                    Card(
+                                        shape = groupCardShape,
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        ),
+                                        border = BorderStroke(0.8.dp, RollcallTheme.hairline),
+                                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                                         modifier = Modifier
-                                            .padding(end = 6.dp)
-                                            .size(18.dp),
-                                    )
-                                    Text(
-                                        text = "添加账号",
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
+                                            .fillMaxWidth()
+                                            .shadow(
+                                                elevation = RollcallTheme.cardShadowElevation,
+                                                shape = groupCardShape,
+                                                clip = false,
+                                                ambientColor = RollcallTheme.cardShadowAmbient,
+                                                spotColor = RollcallTheme.cardShadowSpot,
+                                            ),
+                                    ) {
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            groupAccounts.forEachIndexed { idx, account ->
+                                                if (idx > 0) {
+                                                    HorizontalDivider(
+                                                        modifier = Modifier.padding(start = 58.dp, end = 16.dp),
+                                                        thickness = 0.6.dp,
+                                                        color = RollcallTheme.hairline,
+                                                    )
+                                                }
+                                                AccountCompactRow(
+                                                    account = account,
+                                                    isTrustedSession = viewModel.isAccountTrusted(account.id),
+                                                    onClick = { editingAccountId = account.id },
+                                                    onToggleEnabled = { enabled ->
+                                                        viewModel.setAccountEnabled(account.id, enabled)
+                                                    },
+                                                )
+                                            }
+
+                                            if (canAddMore) {
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                                    thickness = 0.6.dp,
+                                                    color = RollcallTheme.hairline,
+                                                )
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { addingToGroupId = groupId }
+                                                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Add,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier
+                                                            .padding(end = 5.dp)
+                                                            .size(17.dp),
+                                                    )
+                                                    Text(
+                                                        text = "添加账号",
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -340,11 +495,16 @@ fun SettingsScreen(
 }
 
 /**
- * 设置主页：按「签到 / 通知与账号 / 其他」三组展示各配置入口及实时摘要，右上角支持切换当前账号。
+ * 设置主页：按「晚点名 / 学习中心 / 通知与账号 / 其他」展示各配置入口及实时摘要。
  */
 @Composable
 private fun SettingsHubScreen(
-    visibleAccounts: List<AccountConfig>,
+    rollcallPrimaryAccounts: List<AccountConfig>,
+    totalAccountCount: Int,
+    groupAName: String,
+    groupBName: String,
+    seatFavoritesCount: Int,
+    seatPriorityCount: Int,
     currentAccountId: String,
     referenceLocation: AccountConfig,
     windowSettings: WindowSettings,
@@ -355,6 +515,7 @@ private fun SettingsHubScreen(
     hasNotificationPermission: Boolean,
     onSelectAccount: (String) -> Unit,
     onOpenSubPage: (SettingsSubPage) -> Unit,
+    onOpenSeatFavorites: () -> Unit,
 ) {
     val locationSubtitle = referenceLocation.actualLocation.ifBlank { "未设置" }
     val windowSubtitle = when {
@@ -367,14 +528,14 @@ private fun SettingsHubScreen(
     } else {
         "${vacationRanges.size} 个跳过区间"
     }
+    val seatFavoritesSubtitle = "已收藏 $seatFavoritesCount 个 · 优先级 $seatPriorityCount 个"
     val notifySubtitle = when {
         !localNotifyEnabled -> "已关闭"
         !hasNotificationPermission -> "待开启系统权限"
         else -> "已开启"
     }
     val showNotifyWarningDot = localNotifyEnabled && !hasNotificationPermission
-    val enabledCount = visibleAccounts.count { it.enabled }
-    val accountsSubtitle = "已启用 $enabledCount / ${visibleAccounts.size}"
+    val accountsSubtitle = "共 $totalAccountCount 个账号 · $groupAName / $groupBName"
 
     val isNarrow = LocalConfiguration.current.screenWidthDp < 360
     val statusColors = RollcallTheme.statusColors
@@ -416,16 +577,17 @@ private fun SettingsHubScreen(
                 )
 
                 AccountSwitcherPill(
-                    accounts = visibleAccounts,
+                    accounts = rollcallPrimaryAccounts,
                     currentAccountId = currentAccountId,
                     onSelectAccount = onSelectAccount,
                     onManageAccounts = { onOpenSubPage(SettingsSubPage.ACCOUNTS) },
+                    labelProvider = { acc -> rollcallPrimaryLabel(acc, groupAName, groupBName) },
                 )
             }
         }
 
         item(key = "group_checkin") {
-            SettingsMenuGroup(title = "签到") {
+            SettingsMenuGroup(title = "晚点名") {
                 SettingsMenuRow(
                     icon = Icons.Rounded.LocationOn,
                     iconBg = neutralIconBg,
@@ -451,6 +613,19 @@ private fun SettingsHubScreen(
                     title = "假期跳过",
                     subtitle = vacationSubtitle,
                     onClick = { onOpenSubPage(SettingsSubPage.VACATION) },
+                )
+            }
+        }
+
+        item(key = "group_seat") {
+            SettingsMenuGroup(title = "学习中心") {
+                SettingsMenuRow(
+                    icon = Icons.Rounded.Star,
+                    iconBg = neutralIconBg,
+                    iconTint = neutralIconTint,
+                    title = "常座收藏与预约优先级",
+                    subtitle = seatFavoritesSubtitle,
+                    onClick = onOpenSeatFavorites,
                 )
             }
         }
@@ -613,7 +788,9 @@ private fun SettingsMenuDivider() {
 @Composable
 private fun SettingsSubPageContainer(
     subPage: SettingsSubPage,
-    visibleAccounts: List<AccountConfig>,
+    rollcallPrimaryAccounts: List<AccountConfig>,
+    groupAName: String,
+    groupBName: String,
     currentAccountId: String,
     onBack: () -> Unit,
     onSelectAccount: (String) -> Unit,
@@ -678,10 +855,11 @@ private fun SettingsSubPageContainer(
 
             if (showAccountPill) {
                 AccountSwitcherPill(
-                    accounts = visibleAccounts,
+                    accounts = rollcallPrimaryAccounts,
                     currentAccountId = currentAccountId,
                     onSelectAccount = onSelectAccount,
                     onManageAccounts = onManageAccounts,
+                    labelProvider = { acc -> rollcallPrimaryLabel(acc, groupAName, groupBName) },
                 )
             }
         }
@@ -698,32 +876,350 @@ private fun SettingsSubPageContainer(
     }
 }
 
-/** 单个账号凭据配置卡片：支持独立启用开关、学号密码或 Token 保存及副账号移除。 */
 @Composable
-private fun AccountConfigCard(
+private fun AccountGroupHeader(
+    groupName: String,
+    count: Int,
+    maxCount: Int,
+    onRename: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, end = 2.dp, top = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = groupName,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                Text(
+                    text = "$count / $maxCount",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(0.8.dp, RollcallTheme.hairline),
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .clickable(onClick = onRename),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = "改组名",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+    }
+}
+
+/** 紧凑单行账号列表项：不内嵌展开输入框，点击后在弹窗中编辑名称与凭据。 */
+@Composable
+private fun AccountCompactRow(
+    account: AccountConfig,
+    isTrustedSession: Boolean,
+    onClick: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+) {
+    val isPrimary = account.isGroupPrimary
+    val statusColors = RollcallTheme.statusColors
+    val hasCredentials = account.username.isNotBlank() || account.token.isNotBlank()
+    val subtitleLine = buildString {
+        if (account.username.isNotBlank()) {
+            append(account.username)
+        } else if (account.token.isNotBlank()) {
+            append("已配置凭证")
+        } else {
+            append("点击填写账号")
+        }
+        if (isTrustedSession) {
+            append(" · 已认证")
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .background(
+                        if (isPrimary && account.enabled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = accountBadgeChar(account),
+                    color = if (isPrimary && account.enabled) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = accountDisplayLabel(account),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isPrimary) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = statusColors.successContainer,
+                        ) {
+                            Text(
+                                text = "晚点名主号",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = statusColors.onSuccessContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = subtitleLine,
+                    fontSize = 12.sp,
+                    fontFamily = if (account.username.isNotBlank()) FontFamily.Monospace else FontFamily.Default,
+                    color = if (hasCredentials) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        statusColors.waiting
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (isPrimary) {
+                Switch(
+                    checked = account.enabled,
+                    onCheckedChange = onToggleEnabled,
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "编辑账号",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.size(19.dp),
+            )
+        }
+    }
+}
+
+/** 弹窗添加新账号：填写自定义名称、学号与密码后直接入组，列表保持紧凑。 */
+@Composable
+private fun AccountAddDialog(
+    groupName: String,
+    suggestedName: String,
+    onDismiss: () -> Unit,
+    onConfirmAdd: (name: String, username: String, password: String) -> List<String>,
+) {
+    var nameText by remember { mutableStateOf("") }
+    var usernameText by remember { mutableStateOf("") }
+    var passwordText by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var errors by remember { mutableStateOf<List<String>>(emptyList()) }
+    val errorMsg = errors.firstOrNull()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        title = {
+            Text(
+                text = "添加账号 · $groupName",
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { if (it.length <= 14) nameText = it },
+                    label = { Text("账号名称") },
+                    placeholder = { Text(suggestedName) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = usernameText,
+                    onValueChange = {
+                        usernameText = it
+                        errors = emptyList()
+                    },
+                    label = { Text("学号") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    isError = errorMsg != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = passwordText,
+                    onValueChange = {
+                        passwordText = it
+                        errors = emptyList()
+                    },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    visualTransformation = if (passwordVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                            )
+                        }
+                    },
+                    isError = errorMsg != null,
+                    supportingText = errorMsg?.let { msg -> { Text(msg) } },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val result = onConfirmAdd(
+                        nameText.trim().ifBlank { suggestedName },
+                        usernameText.trim(),
+                        passwordText,
+                    )
+                    errors = result
+                },
+                shape = RoundedCornerShape(50),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
+            ) {
+                Text("保存", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+/** 弹窗编辑已有账号：支持自定义名称、修改学号密码、短信验证与成员移除。 */
+@Composable
+private fun AccountEditDialog(
     account: AccountConfig,
     canRemove: Boolean,
     isTrustedSession: Boolean,
-    onToggleEnabled: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
     onSaveAccount: (AccountConfig) -> List<String>,
-    onStartSmsAuth: () -> Unit,
+    onStartSmsAuth: (AccountConfig) -> Unit,
     onRemoveAccount: () -> Unit,
-    onShowMessage: (String) -> Unit,
 ) {
-    var tokenText by remember(account.id, account.token) { mutableStateOf(account.token) }
+    val isPrimary = account.isGroupPrimary
+    var displayNameText by remember(account.id, account.displayName) {
+        mutableStateOf(account.displayName)
+    }
     var usernameText by remember(account.id, account.username) { mutableStateOf(account.username) }
     var passwordText by remember(account.id, account.password) { mutableStateOf(account.password) }
+    var tokenText by remember(account.id, account.token) { mutableStateOf(account.token) }
     var passwordVisible by remember { mutableStateOf(false) }
     var errors by remember { mutableStateOf<List<String>>(emptyList()) }
     var showRemoveConfirm by remember { mutableStateOf(false) }
-    val statusColors = RollcallTheme.statusColors
+    val credentialError = errors.firstOrNull()
+
+    fun buildCandidate(): AccountConfig = account.copy(
+        displayName = displayNameText.trim().ifBlank { AccountConfig.defaultDisplayName(account.id) },
+        token = if (isPrimary) tokenText.trim() else "",
+        username = usernameText.trim(),
+        password = passwordText,
+    )
 
     if (showRemoveConfirm) {
         AlertDialog(
             onDismissRequest = { showRemoveConfirm = false },
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             title = { Text("移除该账号？") },
-            text = { Text("将清除该账号的本地凭据与位置设置，签到记录保留。") },
+            text = { Text("将清除该账号的本地凭据与认证缓存，历史记录保留。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -740,210 +1236,167 @@ private fun AccountConfigCard(
                 }
             },
         )
+        return
     }
 
-    val credentialError = errors.firstOrNull()
-
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
-        border = BorderStroke(1.dp, RollcallTheme.hairline),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        title = {
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .background(
-                                if (account.enabled) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainer
-                                },
-                                CircleShape,
-                            ),
-                        contentAlignment = Alignment.Center,
+                Text("编辑账号", fontWeight = FontWeight.Bold)
+                if (isTrustedSession) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = RollcallTheme.statusColors.successContainer,
                     ) {
                         Text(
-                            text = accountBadgeChar(account),
-                            color = if (account.enabled) {
-                                MaterialTheme.colorScheme.onPrimary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    Column {
-                        Text(
-                            text = accountDisplayLabel(account),
-                            fontSize = 15.5.sp,
+                            text = "已认证",
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            text = when {
-                                !account.enabled -> "已停用"
-                                isTrustedSession -> "已启用 · 已信任设备"
-                                else -> "已启用"
-                            },
-                            fontSize = 12.sp,
-                            color = if (account.enabled) {
-                                statusColors.success
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            color = RollcallTheme.statusColors.onSuccessContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
                     }
                 }
-                Switch(
-                    checked = account.enabled,
-                    onCheckedChange = onToggleEnabled,
-                )
             }
-
-            OutlinedTextField(
-                value = usernameText,
-                onValueChange = {
-                    usernameText = it
-                    errors = emptyList()
-                },
-                label = { Text("学号") },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                isError = credentialError != null,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            OutlinedTextField(
-                value = passwordText,
-                onValueChange = {
-                    passwordText = it
-                    errors = emptyList()
-                },
-                label = { Text("密码") },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                visualTransformation = if (passwordVisible) {
-                    VisualTransformation.None
-                } else {
-                    PasswordVisualTransformation()
-                },
-                trailingIcon = {
-                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                        Icon(
-                            imageVector = if (passwordVisible) {
-                                Icons.Rounded.VisibilityOff
-                            } else {
-                                Icons.Rounded.Visibility
-                            },
-                            contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
-                        )
-                    }
-                },
-                isError = credentialError != null,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            OutlinedTextField(
-                value = tokenText,
-                onValueChange = {
-                    tokenText = it
-                    errors = emptyList()
-                },
-                label = { Text("Token（选填）") },
-                placeholder = { Text("免登凭证，可留空") },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                isError = credentialError != null,
-                supportingText = credentialError?.let { msg -> { Text(msg) } },
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (canRemove) {
-                    TextButton(onClick = { showRemoveConfirm = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .padding(end = 4.dp)
-                                .size(16.dp),
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                        Text("移除", color = MaterialTheme.colorScheme.error)
-                    }
-                } else {
-                    Spacer(modifier = Modifier.weight(1f))
+                OutlinedTextField(
+                    value = displayNameText,
+                    onValueChange = { if (it.length <= 14) displayNameText = it },
+                    label = { Text("账号名称") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = usernameText,
+                    onValueChange = {
+                        usernameText = it
+                        errors = emptyList()
+                    },
+                    label = { Text("学号") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    isError = credentialError != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = passwordText,
+                    onValueChange = {
+                        passwordText = it
+                        errors = emptyList()
+                    },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    visualTransformation = if (passwordVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                            )
+                        }
+                    },
+                    isError = credentialError != null,
+                    supportingText = if (!isPrimary) {
+                        credentialError?.let { msg -> { Text(msg) } }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (isPrimary) {
+                    OutlinedTextField(
+                        value = tokenText,
+                        onValueChange = {
+                            tokenText = it
+                            errors = emptyList()
+                        },
+                        label = { Text("Token（选填）") },
+                        placeholder = { Text("晚点名免登凭证，可留空") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        isError = credentialError != null,
+                        supportingText = credentialError?.let { msg -> { Text(msg) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            val candidate = account.copy(
-                                token = tokenText.trim(),
-                                username = usernameText.trim(),
-                                password = passwordText,
+                    if (canRemove) {
+                        TextButton(
+                            onClick = { showRemoveConfirm = true },
+                            contentPadding = PaddingValues(horizontal = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .size(16.dp),
                             )
-                            if (candidate.username.isNotBlank() && candidate.password.isNotBlank()) {
-                                onSaveAccount(candidate)
-                            }
-                            onStartSmsAuth()
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, RollcallTheme.hairline),
-                    ) {
-                        Text("短信验证", fontWeight = FontWeight.Medium)
+                            Text("移除账号", color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
 
-                    Button(
-                        onClick = {
-                            val candidate = account.copy(
-                                token = tokenText.trim(),
-                                username = usernameText.trim(),
-                                password = passwordText,
-                            )
-                            val result = onSaveAccount(candidate)
-                            errors = result
-                            if (result.isEmpty()) {
-                                onShowMessage("已保存账号")
-                            }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        elevation = ButtonDefaults.buttonElevation(
-                            defaultElevation = 0.dp,
-                            pressedElevation = 0.dp,
-                        ),
+                    OutlinedButton(
+                        onClick = { onStartSmsAuth(buildCandidate()) },
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, RollcallTheme.hairline),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp),
                     ) {
-                        Text("保存", fontWeight = FontWeight.SemiBold)
+                        Text("短信验证", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
-        }
-    }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    errors = onSaveAccount(buildCandidate())
+                },
+                shape = RoundedCornerShape(50),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
+            ) {
+                Text("保存", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 /** 自动签到总开关与精确闹钟权限状态卡片（未授精确闹钟时展示降级说明与授权入口）。 */

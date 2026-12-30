@@ -9,6 +9,7 @@ import cn.fzu.rollcall.data.parseWindowTimeOrNull
 import cn.fzu.rollcall.model.AccountConfig
 import cn.fzu.rollcall.model.CheckinRecord
 import cn.fzu.rollcall.model.PersistedSsoCookie
+import cn.fzu.rollcall.model.SeatHistoryRecord
 import cn.fzu.rollcall.model.TodayStatus
 import cn.fzu.rollcall.model.VacationRange
 import cn.fzu.rollcall.network.AttnClient
@@ -78,6 +79,17 @@ class CheckinRepository(
         }
     }
 
+    fun observeSeatHistory(): Flow<List<SeatHistoryRecord>> =
+        historyStore.observeSeatRecordsByDateDesc()
+
+    suspend fun recordSeatHistory(record: SeatHistoryRecord) {
+        historyStore.insertSeatRecord(record)
+    }
+
+    suspend fun clearSeatHistory() {
+        historyStore.clearSeatRecords()
+    }
+
     suspend fun clearHistory() {
         historyStore.clearAll()
     }
@@ -92,6 +104,16 @@ class CheckinRepository(
             record.date == today &&
                 (record.state == CheckinRecord.STATE_SUCCESS ||
                     record.state == CheckinRecord.STATE_PROCESSING)
+        }
+    }
+
+    /** 若今日本地最新记录仍停留在「处理中」，且学校接口已确认完成，则同步补写一条已签到记录。 */
+    suspend fun syncConfirmedStatusIfProcessing(accountId: String, observedState: String?) {
+        if (observedState != CheckinRecord.STATE_SUCCESS) return
+        val today = AppConfig.beijingToday().toString()
+        val latestToday = historyStore.getByAccount(accountId).firstOrNull { it.date == today }
+        if (latestToday?.state == CheckinRecord.STATE_PROCESSING) {
+            saveHistory(accountId, CheckinOutcome.Success("学校已确认签到成功。"), CheckinRecord.STATE_SUCCESS, "学校已确认签到成功。")
         }
     }
 
@@ -213,22 +235,28 @@ class CheckinRepository(
                 return outcome
             }
 
-            // 6. 提交后只重查状态、不重发 clockIn：最多 3 次，每次间隔 2 秒
+            // 6. 提交后只重查状态、不重发 clockIn：最多 3 次，等待学校由 PROCESSING 转为 SUCCESS
+            var sawProcessing = false
             for (attempt in 0 until 3) {
-                if (attempt > 0) {
-                    delay(2_000L)
-                }
+                delay(if (attempt == 0) 1_500L else 2_000L)
                 val verified = withContext(Dispatchers.IO) {
                     queryTodayTask(client)
                 }
-                if (verified.state == CheckinRecord.STATE_SUCCESS ||
-                    verified.state == CheckinRecord.STATE_PROCESSING
-                ) {
+                if (verified.state == CheckinRecord.STATE_SUCCESS) {
                     val msg = "已重新查询学校状态，显示已签到。"
                     val outcome = CheckinOutcome.Success(msg)
-                    saveHistory(account.id, outcome, verified.state, msg)
+                    saveHistory(account.id, outcome, CheckinRecord.STATE_SUCCESS, msg)
                     return outcome
                 }
+                if (verified.state == CheckinRecord.STATE_PROCESSING) {
+                    sawProcessing = true
+                }
+            }
+            if (sawProcessing) {
+                val msg = "签到已受理，学校正在处理中。"
+                val outcome = CheckinOutcome.Success(msg)
+                saveHistory(account.id, outcome, CheckinRecord.STATE_PROCESSING, msg)
+                return outcome
             }
 
             val unconfirmedMsg = "签到已提交，但三次查询仍未确认成功，请立即在 App 核实。"

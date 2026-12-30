@@ -36,6 +36,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -69,6 +70,7 @@ import cn.fzu.rollcall.data.AppConfig
 import cn.fzu.rollcall.data.HistoryStore
 import cn.fzu.rollcall.model.AccountConfig
 import cn.fzu.rollcall.model.CheckinRecord
+import cn.fzu.rollcall.model.SeatHistoryRecord
 import cn.fzu.rollcall.ui.theme.PorcelainBgTop
 import cn.fzu.rollcall.ui.theme.RollcallTheme
 import java.time.Instant
@@ -76,6 +78,7 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
 private val HISTORY_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+private val SEAT_TIME_HM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 
 private enum class HistoryStatusFilter(val label: String) {
     ALL("全部"),
@@ -84,6 +87,22 @@ private enum class HistoryStatusFilter(val label: String) {
     SKIPPED("已跳过"),
 }
 
+private enum class SeatActionFilter(val label: String, val actionCode: String?) {
+    ALL("全部", null),
+    RESERVE("预约", SeatHistoryRecord.ACTION_RESERVE),
+    SIGNIN("签到", SeatHistoryRecord.ACTION_SIGNIN),
+    MAKEUP("补签", SeatHistoryRecord.ACTION_MAKEUP),
+    SIGNOUT("签退", SeatHistoryRecord.ACTION_SIGNOUT),
+    CANCEL("取消", SeatHistoryRecord.ACTION_CANCEL),
+}
+
+private data class SeatAccountDayGroup(
+    val key: String,
+    val date: String,
+    val accountLabel: String,
+    val items: List<SeatHistoryRecord>,
+)
+
 private data class RecentDateOption(
     val isoDate: String?,
     val chipLabel: String,
@@ -91,16 +110,17 @@ private data class RecentDateOption(
 )
 
 /**
- * 历史记录页顶部栏：展示标题与清空记录入口（有记录时显示）。
+ * 历史记录页顶部栏：顶部双模块胶囊切换（晚点名 | 学习中心）与当前模式清空入口。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HistoryTopBar(
+    mode: AppModuleMode,
+    onSelectMode: (AppModuleMode) -> Unit,
     hasRecords: Boolean,
     onRequestClear: () -> Unit,
 ) {
     val isDark = RollcallTheme.isDark
-    val isNarrow = LocalConfiguration.current.screenWidthDp < 360
     val scrolledContainer = if (isDark) {
         MaterialTheme.colorScheme.background.copy(alpha = 0.94f)
     } else {
@@ -109,16 +129,9 @@ fun HistoryTopBar(
 
     TopAppBar(
         title = {
-            Text(
-                text = "历史",
-                style = if (isNarrow) {
-                    MaterialTheme.typography.titleLarge
-                } else {
-                    MaterialTheme.typography.headlineSmall
-                },
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            AppModeSwitcherPill(
+                mode = mode,
+                onSelect = onSelectMode,
             )
         },
         actions = {
@@ -150,7 +163,8 @@ fun HistoryTopBar(
 }
 
 /**
- * 签到历史记录页：仅保留并展示最近 7 天北京日期的本地 Room 记录，支持关键词查询、按日期与状态筛选及确认清空。
+ * 历史记录页：支持晚点名记录与学习中心操作记录双模式切换，均仅保留最近 7 天北京日期。
+ * 学习中心记录采用「按日期 + 账号低密度分组」卡片展示，同一账号当日多次操作合并于一张卡片内。
  */
 @Composable
 fun HistoryScreen(
@@ -159,21 +173,158 @@ fun HistoryScreen(
     onDismissClearDialog: () -> Unit,
     onConfirmClear: () -> Unit,
 ) {
+    val historyMode by viewModel.historyMode.collectAsStateWithLifecycle()
     val records by viewModel.historyRecords.collectAsStateWithLifecycle()
+    val seatRecords by viewModel.seatHistoryRecords.collectAsStateWithLifecycle()
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val groupAName by viewModel.groupAName.collectAsStateWithLifecycle()
+    val groupBName by viewModel.groupBName.collectAsStateWithLifecycle()
     val bottomClearance = rememberDockClearanceBottom()
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedStatus by rememberSaveable { mutableStateOf(HistoryStatusFilter.ALL) }
     var selectedDate by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val accountNames = remember(accounts) {
-        accounts.associate { it.id to it.displayName }
+    var seatSearchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedSeatAction by rememberSaveable { mutableStateOf(SeatActionFilter.ALL) }
+    var selectedSeatDate by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val accountNames = remember(accounts, groupAName, groupBName) {
+        accounts.associate { acc ->
+            acc.id to rollcallPrimaryLabel(acc, groupAName, groupBName)
+        }
     }
 
     val todayCn = AppConfig.beijingToday()
     val recentDateOptions = remember(todayCn) {
         buildRecent7DayOptions(todayCn)
+    }
+
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = onDismissClearDialog,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            title = {
+                Text(if (historyMode == AppModuleMode.SEAT) "清空学习中心记录" else "清空签到记录")
+            },
+            text = { Text("清空后无法恢复，确定继续？") },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmClear,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("清空")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissClearDialog) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    if (historyMode == AppModuleMode.SEAT) {
+        val normalizedSeatQuery = seatSearchQuery.trim()
+        val filteredSeatRecords = remember(
+            seatRecords,
+            normalizedSeatQuery,
+            selectedSeatAction,
+            selectedSeatDate,
+        ) {
+            seatRecords.filter { rec ->
+                val actionOk = selectedSeatAction.actionCode == null ||
+                    rec.actionType == selectedSeatAction.actionCode
+                if (!actionOk) return@filter false
+                if (selectedSeatDate != null && rec.date != selectedSeatDate) {
+                    return@filter false
+                }
+                if (normalizedSeatQuery.isEmpty()) return@filter true
+                val actLabel = SeatHistoryRecord.actionLabel(rec.actionType)
+                rec.date.contains(normalizedSeatQuery, ignoreCase = true) ||
+                    rec.accountLabel.contains(normalizedSeatQuery, ignoreCase = true) ||
+                    actLabel.contains(normalizedSeatQuery, ignoreCase = true) ||
+                    rec.detail.contains(normalizedSeatQuery, ignoreCase = true)
+            }
+        }
+
+        // 低密度聚合：同一北京日期 + 同一账号归并为一张卡片，日期仅在卡片顶栏展示一次
+        val groupedSeatCards = remember(filteredSeatRecords) {
+            val map = LinkedHashMap<String, MutableList<SeatHistoryRecord>>()
+            filteredSeatRecords.forEach { rec ->
+                val key = "${rec.date}|${rec.accountLabel}"
+                map.getOrPut(key) { mutableListOf() }.add(rec)
+            }
+            map.entries.map { (key, list) ->
+                val first = list.first()
+                SeatAccountDayGroup(
+                    key = key,
+                    date = first.date,
+                    accountLabel = first.accountLabel,
+                    items = list,
+                )
+            }
+        }
+
+        val hasActiveSeatFilter = normalizedSeatQuery.isNotEmpty() ||
+            selectedSeatAction != SeatActionFilter.ALL ||
+            selectedSeatDate != null
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 18.dp,
+                end = 18.dp,
+                top = 8.dp,
+                bottom = bottomClearance,
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "seat_history_search_filter") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    HistorySearchBar(
+                        query = seatSearchQuery,
+                        onQueryChange = { seatSearchQuery = it },
+                        placeholder = "搜索日期、账号、座位或操作",
+                    )
+                    SeatHistoryFilterRow(
+                        selectedAction = selectedSeatAction,
+                        onSelectAction = { selectedSeatAction = it },
+                        selectedDate = selectedSeatDate,
+                        dateOptions = recentDateOptions,
+                        onSelectDate = { selectedSeatDate = it },
+                    )
+                }
+            }
+
+            if (seatRecords.isEmpty()) {
+                item(key = "seat_history_empty_all") {
+                    HistoryEmptyPlaceholder(text = "暂无学习中心记录")
+                }
+            } else if (groupedSeatCards.isEmpty()) {
+                item(key = "seat_history_empty_filter") {
+                    HistoryNoMatchCard(
+                        showReset = hasActiveSeatFilter,
+                        onReset = {
+                            seatSearchQuery = ""
+                            selectedSeatAction = SeatActionFilter.ALL
+                            selectedSeatDate = null
+                        },
+                    )
+                }
+            } else {
+                items(
+                    items = groupedSeatCards,
+                    key = { it.key },
+                ) { group ->
+                    SeatAccountDayCard(group = group)
+                }
+            }
+        }
+        return
     }
 
     val normalizedQuery = searchQuery.trim()
@@ -213,31 +364,6 @@ fun HistoryScreen(
         selectedStatus != HistoryStatusFilter.ALL ||
         selectedDate != null
 
-    if (showClearDialog) {
-        AlertDialog(
-            onDismissRequest = onDismissClearDialog,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            title = { Text("清空签到记录") },
-            text = { Text("清空后无法恢复，确定继续？") },
-            confirmButton = {
-                Button(
-                    onClick = onConfirmClear,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                    ),
-                ) {
-                    Text("清空")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismissClearDialog) {
-                    Text("取消")
-                }
-            },
-        )
-    }
-
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
@@ -267,86 +393,18 @@ fun HistoryScreen(
 
         if (records.isEmpty()) {
             item(key = "history_empty_all") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 88.dp, bottom = 32.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(56.dp)
-                                .background(MaterialTheme.colorScheme.surfaceContainerLow, CircleShape)
-                                .border(0.8.dp, RollcallTheme.hairline, CircleShape),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.History,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(24.dp),
-                            )
-                        }
-                        Text(
-                            text = "暂无签到记录",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
+                HistoryEmptyPlaceholder(text = "暂无签到记录")
             }
         } else if (filteredRecords.isEmpty()) {
             item(key = "history_empty_filter") {
-                val emptyShape = RoundedCornerShape(22.dp)
-                Surface(
-                    shape = emptyShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(0.8.dp, RollcallTheme.hairline),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "没有匹配的记录",
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (hasActiveFilter) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .clickable {
-                                        searchQuery = ""
-                                        selectedStatus = HistoryStatusFilter.ALL
-                                        selectedDate = null
-                                    },
-                            ) {
-                                Text(
-                                    text = "重置筛选",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                                )
-                            }
-                        }
-                    }
-                }
+                HistoryNoMatchCard(
+                    showReset = hasActiveFilter,
+                    onReset = {
+                        searchQuery = ""
+                        selectedStatus = HistoryStatusFilter.ALL
+                        selectedDate = null
+                    },
+                )
             }
         } else {
             items(
@@ -363,11 +421,96 @@ fun HistoryScreen(
     }
 }
 
+@Composable
+private fun HistoryEmptyPlaceholder(text: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 88.dp, bottom = 32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow, CircleShape)
+                    .border(0.8.dp, RollcallTheme.hairline, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HistoryNoMatchCard(
+    showReset: Boolean,
+    onReset: () -> Unit,
+) {
+    val emptyShape = RoundedCornerShape(22.dp)
+    Surface(
+        shape = emptyShape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(0.8.dp, RollcallTheme.hairline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "没有匹配的记录",
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (showReset) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onReset),
+                ) {
+                    Text(
+                        text = "重置筛选",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 /** 轻量极简搜索胶囊：即时按日期、账号、状态或结果摘要检索近 7 天记录。 */
 @Composable
 private fun HistorySearchBar(
     query: String,
     onQueryChange: (String) -> Unit,
+    placeholder: String = "搜索日期、账号或状态",
 ) {
     val barShape = RoundedCornerShape(16.dp)
     Surface(
@@ -405,7 +548,7 @@ private fun HistorySearchBar(
             ) {
                 if (query.isEmpty()) {
                     Text(
-                        text = "搜索日期、账号或状态",
+                        text = placeholder,
                         fontSize = 13.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                         maxLines = 1,
@@ -761,4 +904,272 @@ private fun HistoryRecordCard(
             }
         }
     }
+}
+
+/** 学习中心横向操作筛选胶囊 + 近 7 天纯 YYYY-MM-DD 日期下拉选择。 */
+@Composable
+private fun SeatHistoryFilterRow(
+    selectedAction: SeatActionFilter,
+    onSelectAction: (SeatActionFilter) -> Unit,
+    selectedDate: String?,
+    dateOptions: List<RecentDateOption>,
+    onSelectDate: (String?) -> Unit,
+) {
+    var dateMenuExpanded by remember { mutableStateOf(false) }
+    val currentDateOption = remember(selectedDate, dateOptions) {
+        dateOptions.firstOrNull { it.isoDate == selectedDate } ?: dateOptions.first()
+    }
+
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        items(SeatActionFilter.entries) { filter ->
+            val selected = selectedAction == filter
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                },
+                border = if (selected) null else BorderStroke(0.8.dp, RollcallTheme.hairline),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable { onSelectAction(filter) },
+            ) {
+                Text(
+                    text = filter.label,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                )
+            }
+        }
+
+        item(key = "seat_date_picker_chip") {
+            val isFilteredDate = selectedDate != null
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (isFilteredDate) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    },
+                    border = if (isFilteredDate) null else BorderStroke(0.8.dp, RollcallTheme.hairline),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { dateMenuExpanded = true },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 11.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CalendarToday,
+                            contentDescription = null,
+                            tint = if (isFilteredDate) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = currentDateOption.chipLabel,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isFilteredDate) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "按日期筛选",
+                            tint = if (isFilteredDate) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+
+                DropdownMenu(
+                    expanded = dateMenuExpanded,
+                    onDismissRequest = { dateMenuExpanded = false },
+                    modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow),
+                ) {
+                    dateOptions.forEach { option ->
+                        val active = option.isoDate == selectedDate
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = option.menuLabel,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            },
+                            trailingIcon = if (active) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                dateMenuExpanded = false
+                                onSelectDate(option.isoDate)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 学习中心按「账号 + 日期」低密度聚合卡片：
+ * 顶部仅展示一次账号名称与日期，下方以简洁单行逐条列出该账号当日执行的操作。
+ */
+@Composable
+private fun SeatAccountDayCard(
+    group: SeatAccountDayGroup,
+) {
+    val statusColors = RollcallTheme.statusColors
+    val cardShape = RoundedCornerShape(22.dp)
+    Card(
+        shape = cardShape,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        border = BorderStroke(0.8.dp, RollcallTheme.hairline),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = RollcallTheme.cardShadowElevation,
+                shape = cardShape,
+                clip = false,
+                ambientColor = RollcallTheme.cardShadowAmbient,
+                spotColor = RollcallTheme.cardShadowSpot,
+            ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = group.accountLabel,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp),
+                )
+                Text(
+                    text = group.date,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+
+            HorizontalDivider(
+                thickness = 0.6.dp,
+                color = RollcallTheme.hairline,
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                group.items.forEach { item ->
+                    val actLabel = SeatHistoryRecord.actionLabel(item.actionType)
+                    val (pillBg, pillFg) = when {
+                        !item.success -> statusColors.failedContainer to statusColors.onFailedContainer
+                        item.actionType == SeatHistoryRecord.ACTION_CANCEL ->
+                            MaterialTheme.colorScheme.surfaceContainer to MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> statusColors.successContainer to statusColors.onSuccessContainer
+                    }
+                    val cleanDetail = remember(item.detail, group.date) {
+                        cleanSeatHistoryDetail(item.detail, group.date)
+                    }
+                    val hmTime = remember(item.createdAt) {
+                        Instant.ofEpochMilli(item.createdAt)
+                            .atZone(AppConfig.ZONE_BEIJING)
+                            .format(SEAT_TIME_HM_FORMATTER)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = pillBg,
+                        ) {
+                            Text(
+                                text = actLabel,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = pillFg,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                        Text(
+                            text = cleanDetail.ifBlank { if (item.success) "已完成" else "结果待核实" },
+                            fontSize = 13.5.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = hmTime,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun cleanSeatHistoryDetail(detail: String, groupDate: String): String {
+    var s = detail.trim()
+    if (s.startsWith(groupDate)) {
+        s = s.removePrefix(groupDate).trimStart(' ', '·', '-', '—')
+    }
+    return s
 }

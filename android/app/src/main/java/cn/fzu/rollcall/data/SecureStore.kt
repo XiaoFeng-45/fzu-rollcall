@@ -68,7 +68,7 @@ class SecureStore(context: Context) {
         val actualLocation = normalPrefs.getString(accountKey(id, "actual_location"), "").orEmpty()
         val enabled = normalPrefs.getBoolean(
             accountKey(id, "enabled"),
-            id == AccountConfig.ID_PRIMARY,
+            AccountConfig.isPrimaryId(id),
         )
 
         return AccountConfig(
@@ -189,20 +189,49 @@ class SecureStore(context: Context) {
         normalPrefs.getLong(accountKey(id, "sso_trusted_at"), 0L)
 
     fun isAccountAdded(id: String): Boolean =
-        normalPrefs.getBoolean(accountKey(id, "added"), id == AccountConfig.ID_PRIMARY)
+        normalPrefs.getBoolean(accountKey(id, "added"), AccountConfig.isPrimaryId(id))
 
     fun setAccountAdded(id: String, added: Boolean) {
         normalPrefs.edit().putBoolean(accountKey(id, "added"), added).apply()
     }
 
+    fun getGroupName(groupId: String): String =
+        normalPrefs.getString(groupNameKey(groupId), null)
+            ?.takeIf { it.isNotBlank() }
+            ?: AccountConfig.defaultGroupName(groupId)
+
+    fun setGroupName(groupId: String, name: String) {
+        val cleaned = name.trim().take(16)
+        if (cleaned.isEmpty()) {
+            normalPrefs.edit().remove(groupNameKey(groupId)).apply()
+        } else {
+            normalPrefs.edit().putString(groupNameKey(groupId), cleaned).apply()
+        }
+    }
+
     fun loadVisibleAccounts(): List<AccountConfig> =
         AccountConfig.ALL_IDS.filter { isAccountAdded(it) }.map { loadAccount(it) }
 
+    fun loadGroupAccounts(groupId: String): List<AccountConfig> =
+        AccountConfig.idsForGroup(groupId).filter { isAccountAdded(it) }.map { loadAccount(it) }
+
+    /** 仅返回每组主账号（晚点名签到唯一允许的账号集合）。 */
+    fun loadRollcallPrimaryAccounts(): List<AccountConfig> =
+        AccountConfig.ROLLCALL_PRIMARY_IDS.map { loadAccount(it) }
+
+    /** 返回已启用的晚点名主账号（成员槽位 2–7 绝不参与晚点名自动/手动签到）。 */
     fun getEnabledAccounts(): List<AccountConfig> {
-        return AccountConfig.ALL_IDS
+        return AccountConfig.ROLLCALL_PRIMARY_IDS
             .filter { isAccountAdded(it) }
             .map { loadAccount(it) }
             .filter { it.enabled }
+    }
+
+    fun getLastHomeMode(): String =
+        normalPrefs.getString(KEY_LAST_HOME_MODE, "rollcall").orEmpty()
+
+    fun setLastHomeMode(mode: String) {
+        normalPrefs.edit().putString(KEY_LAST_HOME_MODE, mode).apply()
     }
 
     fun getAmapApiKey(): String = normalPrefs.getString(KEY_AMAP_API_KEY, "").orEmpty()
@@ -289,6 +318,8 @@ class SecureStore(context: Context) {
 
     private fun accountKey(id: String, field: String): String = "account_${id}_$field"
 
+    private fun groupNameKey(groupId: String): String = "account_group_${groupId}_name"
+
     private fun JSONObject.optNonNullString(key: String): String? {
         if (!has(key) || isNull(key)) return null
         return opt(key)?.toString()
@@ -306,6 +337,7 @@ class SecureStore(context: Context) {
         private const val KEY_WINDOW_RETRY_INTERVAL = "window_retry_interval_minutes"
         private const val KEY_AMAP_API_KEY = "amap_api_key"
         private const val KEY_LOCAL_NOTIFY = "local_notify_enabled"
+        private const val KEY_LAST_HOME_MODE = "last_home_mode"
 
         // 进程级单实例缓存，避免跨组件重复创建 EncryptedSharedPreferences 造成主线程开销
         @Volatile

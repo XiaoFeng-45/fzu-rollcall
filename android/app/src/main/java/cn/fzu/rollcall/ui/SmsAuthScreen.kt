@@ -197,15 +197,36 @@ private fun NativeSmsBottomSheet(
     onVerify: (code: String, phoneInput: String, trustDevice: Boolean) -> Unit,
     onSwitchToWebView: () -> Unit,
 ) {
-    var phoneInput by remember(state.accountId) {
-        mutableStateOf(state.session.phoneNumber)
+    var phoneInput by remember(state.accountId, state.session) {
+        mutableStateOf(
+            if (Regex("^1[0-9]{10}$").matches(state.session.phoneNumber.trim())) {
+                state.session.phoneNumber.trim()
+            } else {
+                ""
+            },
+        )
     }
-    var otpCode by remember(state.accountId) { mutableStateOf("") }
-    var trustDevice by remember(state.accountId) { mutableStateOf(true) }
+    var otpCode by remember(state.accountId, state.session) { mutableStateOf("") }
+    var trustDevice by remember(state.accountId, state.session) { mutableStateOf(true) }
     val otpFocusRequester = remember { FocusRequester() }
 
-    val hasKnownPhone = state.session.maskedPhone.isNotBlank() || state.session.phoneNumber.isNotBlank()
-    val displayPhone = state.session.maskedPhone.ifBlank { state.session.phoneNumber }
+    LaunchedEffect(state.requireManualPhone) {
+        if (state.requireManualPhone && !Regex("^1[0-9]{10}$").matches(phoneInput.trim())) {
+            phoneInput = ""
+        }
+    }
+
+    // 仅当已知真实可发送的号码（非脱敏）且服务端未要求手动输入时，才隐藏手机号输入框
+    val hasKnownPhone = state.session.phoneNumber.isNotBlank() && !state.requireManualPhone
+    val displayPhone = state.session.maskedPhone.ifBlank {
+        val raw = state.session.phoneNumber.trim()
+        when {
+            Regex("^1[0-9]{10}$").matches(raw) -> "${raw.substring(0, 3)}****${raw.substring(7)}"
+            raw.contains("*") -> raw
+            hasKnownPhone -> "已绑定手机号"
+            else -> ""
+        }
+    }
     val statusColors = RollcallTheme.statusColors
 
     Box(
@@ -339,6 +360,11 @@ private fun NativeSmsBottomSheet(
                                     phoneInput = raw.filter { it.isDigit() }.take(11)
                                 },
                                 label = { Text("绑定手机号") },
+                                placeholder = if (state.session.maskedPhone.isNotBlank()) {
+                                    { Text(state.session.maskedPhone) }
+                                } else {
+                                    null
+                                },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                                 shape = RoundedCornerShape(12.dp),
@@ -632,7 +658,11 @@ private fun EmbeddedSsoWebViewOverlay(
         if (captured.compareAndSet(false, true)) {
             val cookieManager = CookieManager.getInstance()
             runCatching { cookieManager.flush() }
-            val ssoCookies = runCatching { cookieManager.getCookie(SsoLogin.SSO_ORIGIN) }.getOrNull()
+            val ssoCookies = runCatching {
+                cookieManager.getCookie(SsoLogin.SSO_BASE)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: cookieManager.getCookie(SsoLogin.SSO_ORIGIN)
+            }.getOrNull()
             latestOnCaptured.value(token, ssoCookies)
         }
         return true

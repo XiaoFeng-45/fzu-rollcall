@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -210,9 +211,17 @@ fun AppNav(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 if (currentRoute == RollcallRoutes.HISTORY) {
+                    val historyMode by viewModel.historyMode.collectAsStateWithLifecycle()
                     val records by viewModel.historyRecords.collectAsStateWithLifecycle()
+                    val seatRecords by viewModel.seatHistoryRecords.collectAsStateWithLifecycle()
                     HistoryTopBar(
-                        hasRecords = records.isNotEmpty(),
+                        mode = historyMode,
+                        onSelectMode = { viewModel.setHistoryMode(it) },
+                        hasRecords = if (historyMode == AppModuleMode.SEAT) {
+                            seatRecords.isNotEmpty()
+                        } else {
+                            records.isNotEmpty()
+                        },
                         onRequestClear = { pendingClearHistoryConfirm = true },
                     )
                 }
@@ -281,12 +290,17 @@ fun AppNav(
                 }
 
                 composable(RollcallRoutes.HISTORY) {
+                    val historyMode by viewModel.historyMode.collectAsStateWithLifecycle()
                     HistoryScreen(
                         viewModel = viewModel,
                         showClearDialog = pendingClearHistoryConfirm,
                         onDismissClearDialog = { pendingClearHistoryConfirm = false },
                         onConfirmClear = {
-                            viewModel.clearHistory()
+                            if (historyMode == AppModuleMode.SEAT) {
+                                viewModel.clearSeatHistory()
+                            } else {
+                                viewModel.clearHistory()
+                            }
                             pendingClearHistoryConfirm = false
                             showSnackbar("已清空记录")
                         },
@@ -457,10 +471,25 @@ internal fun accountDisplayLabel(account: AccountConfig): String =
     account.displayName.ifBlank { AccountConfig.defaultDisplayName(account.id) }
 
 internal fun accountBadgeChar(account: AccountConfig): String {
-    val label = accountDisplayLabel(account)
-    if (account.id == AccountConfig.ID_PRIMARY || label.startsWith("主")) return "主"
-    val trailingDigit = label.lastOrNull { it.isDigit() }
-    return trailingDigit?.toString() ?: label.take(1)
+    val label = accountDisplayLabel(account).trim()
+    if (account.isGroupPrimary) {
+        return if (label == "主账号" || label.isEmpty()) "主" else label.take(1)
+    }
+    if (label.startsWith("成员")) {
+        val trailingDigit = label.lastOrNull { it.isDigit() }
+        if (trailingDigit != null) return trailingDigit.toString()
+    }
+    return label.take(1).ifEmpty { "账" }
+}
+
+internal fun rollcallPrimaryLabel(
+    account: AccountConfig,
+    groupAName: String,
+    groupBName: String,
+): String {
+    val gName = if (account.groupId == AccountConfig.GROUP_B) groupBName else groupAName
+    val aName = account.displayName.ifBlank { AccountConfig.defaultDisplayName(account.id) }
+    return "$gName · $aName"
 }
 
 /**
@@ -472,13 +501,14 @@ internal fun AccountSwitcherPill(
     currentAccountId: String,
     onSelectAccount: (String) -> Unit,
     onManageAccounts: (() -> Unit)? = null,
+    labelProvider: (AccountConfig) -> String = ::accountDisplayLabel,
     modifier: Modifier = Modifier,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val currentAccount = remember(accounts, currentAccountId) {
         accounts.firstOrNull { it.id == currentAccountId } ?: accounts.firstOrNull()
     }
-    val currentLabel = currentAccount?.let { accountDisplayLabel(it) } ?: "主账号"
+    val currentLabel = currentAccount?.let(labelProvider) ?: "主账号"
     val isEnabled = currentAccount?.enabled ?: true
     val canOpenMenu = accounts.size > 1 || onManageAccounts != null
     val statusColors = RollcallTheme.statusColors
@@ -501,9 +531,9 @@ internal fun AccountSwitcherPill(
                 .clickable(enabled = canOpenMenu) { menuExpanded = true },
         ) {
             Row(
-                modifier = Modifier.padding(start = 12.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
+                modifier = Modifier.padding(start = 11.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -515,11 +545,12 @@ internal fun AccountSwitcherPill(
                 )
                 Text(
                     text = currentLabel,
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 126.dp),
                 )
                 if (canOpenMenu) {
                     Icon(
@@ -538,7 +569,7 @@ internal fun AccountSwitcherPill(
             modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow),
         ) {
             accounts.forEach { acc ->
-                val label = accountDisplayLabel(acc)
+                val label = labelProvider(acc)
                 val selected = acc.id == currentAccountId
                 DropdownMenuItem(
                     leadingIcon = {
